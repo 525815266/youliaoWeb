@@ -1,33 +1,37 @@
 .training-body {
   min-height: 100dvh;
-  background: #edf4ff;
+  background:
+    radial-gradient(600px circle at 10% 0%, rgba(37, 99, 235, 0.08), transparent 60%),
+    radial-gradient(500px circle at 92% 8%, rgba(124, 58, 237, 0.07), transparent 58%),
+    var(--bg-canvas, #edf2fb);
 }
 
 .training-topbar {
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   height: 54px;
-  padding: 0 18px;
-  border-bottom: 1px solid #1680df;
-  color: #fff;
-  background: #168df2;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border-subtle, #e5e9f2);
+  color: var(--text-primary, #0f172a);
+  background: var(--bg-glass, rgba(255, 255, 255, 0.85));
+  backdrop-filter: blur(16px);
 }
 
 .training-brand {
   display: flex;
   align-items: center;
   min-width: 0;
-  gap: 8px;
+  gap: 10px;
 }
 
 .training-brand .brand-shield.small {
-  color: var(--you-blue);
-  background: #fff;
+  color: #fff;
+  background: var(--primary-gradient, linear-gradient(135deg, #2563eb, #4f46e5));
 }
 
 .training-brand div {
@@ -36,13 +40,15 @@
 }
 
 .training-brand strong {
-  font-size: 16px;
+  font-size: 15px;
+  font-weight: 700;
   line-height: 1.2;
+  color: var(--text-primary, #0f172a);
   white-space: nowrap;
 }
 
 .training-brand span:last-child {
-  color: rgba(255, 255, 255, 0.82);
+  color: var(--text-muted, #7b879c);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -71,9 +77,10 @@
 .training-list-head,
 .training-card,
 .training-empty {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: #fff;
+  border: 1px solid var(--border-subtle, #e5e9f2);
+  border-radius: var(--radius-md, 11px);
+  background: var(--bg-surface-solid, #ffffff);
+  box-shadow: var(--shadow-sm);
 }
 
 .training-summary-band {
@@ -973,4 +980,252 @@
   .training-flow-note {
     display: grid;
   }
+}
+
+/* Pill checkbox toggles in training page */
+.training-check input[type="checkbox"],
+.training-toggles input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 32px;
+  height: 18px;
+  border: 0;
+  border-radius: 999px;
+  background: #cbd5e1;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+  cursor: pointer;
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.training-check input[type="checkbox"]::after,
+.training-toggles input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 0.2s ease;
+}
+
+.training-check input[type="checkbox"]:checked,
+.training-toggles input[type="checkbox"]:checked {
+  background: linear-gradient(135deg, #2563eb, #6366f1);
+}
+
+.training-check input[type="checkbox"]:checked::after,
+.training-toggles input[type="checkbox"]:checked::after {
+  transform: translateX(14px);
+}
+
+/* Complete Dark Aurora Theme for 话术知识库中心 */
+:root[data-theme="dark"] {
+  --bg: #0b1120;
+  --surface: rgba(17, 24, 39, 0.88);
+  --line: rgba(148, 163, 184, 0.18);
+  --ink: #f1f5f9;
+  --muted: #94a3b8;
+}
+
+:root[data-theme="dark"] .training-body {
+  background:
+    radial-gradient(640px circle at 12% 0%, rgba(59, 130, 246, 0.14), transparent 62%),
+    radial-gradient(540px circle at 92% 8%, rgba(139, 92, 246, 0.14), transparent 60%),
+    #0b1120;
+  color: #f1f5f9;
+}
+
+:root[data-theme="dark"] .training-topbar {
+  background: rgba(15, 23, 42, 0.84);
+  border-bottom-color: rgba(148, 163, 184, 0.16);
+  color: #f1f5f9;
+}
+
+:root[data-theme="dark"] .training-brand strong,
+:root[data-theme="dark"] .training-list-head strong,
+:root[data-theme="dark"] .training-card-head strong,
+:root[data-theme="dark"] .training-queue-bar strong,
+:root[data-theme="dark"] .training-stat strong,
+:root[data-theme="dark"] .promptworks-import-title strong,
+:root[data-theme="dark"] .training-block h3 {
+  color: #f1f5f9;
+}
+
+:root[data-theme="dark"] .training-summary-band,
+:root[data-theme="dark"] .training-list-head,
+:root[data-theme="dark"] .training-card,
+:root[data-theme="dark"] .training-empty {
+  background: rgba(17, 24, 39, 0.88);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+:root[data-theme="dark"] .training-filterbar label,
+:root[data-theme="dark"] .training-toggles label,
+:root[data-theme="dark"] .training-summary-lines,
+:root[data-theme="dark"] .promptworks-import-title span,
+:root[data-theme="dark"] .promptworks-import-controls label span,
+:root[data-theme="dark"] .promptworks-import-empty,
+:root[data-theme="dark"] .training-queue-bar span,
+:root[data-theme="dark"] .training-card-head span {
+  color: #94a3b8;
+}
+
+:root[data-theme="dark"] .training-filterbar input[type="date"],
+:root[data-theme="dark"] .promptworks-import-controls input,
+:root[data-theme="dark"] .keyword-editor,
+:root[data-theme="dark"] .training-editor input,
+:root[data-theme="dark"] .training-editor select,
+:root[data-theme="dark"] .training-editor textarea {
+  background: #0f172a;
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #f1f5f9;
+  color-scheme: dark;
+}
+
+:root[data-theme="dark"] .training-segment {
+  background: #0f172a;
+  border-color: rgba(148, 163, 184, 0.24);
+}
+
+:root[data-theme="dark"] .training-segment button {
+  background: transparent;
+  border-right-color: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .training-segment button.is-active {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+:root[data-theme="dark"] .training-stat,
+:root[data-theme="dark"] .training-flow-note,
+:root[data-theme="dark"] .promptworks-import-panel,
+:root[data-theme="dark"] .training-queue-bar,
+:root[data-theme="dark"] .training-block,
+:root[data-theme="dark"] .training-cluster,
+:root[data-theme="dark"] .training-variant,
+:root[data-theme="dark"] .promptworks-preview-item,
+:root[data-theme="dark"] .training-ai-review {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .training-flow-note strong,
+:root[data-theme="dark"] .training-variant strong,
+:root[data-theme="dark"] .training-ai-review strong,
+:root[data-theme="dark"] .promptworks-import-meta a {
+  color: #60a5fa;
+}
+
+:root[data-theme="dark"] .promptworks-import-meta span,
+:root[data-theme="dark"] .promptworks-import-breakdown span,
+:root[data-theme="dark"] .keyword-chip,
+:root[data-theme="dark"] .training-images a {
+  background: rgba(15, 23, 42, 0.9);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .promptworks-import-meta a {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+:root[data-theme="dark"] .promptworks-import-breakdown strong,
+:root[data-theme="dark"] .promptworks-preview-item p,
+:root[data-theme="dark"] .training-kv dd,
+:root[data-theme="dark"] .training-block pre,
+:root[data-theme="dark"] .training-override p,
+:root[data-theme="dark"] .training-mini-list p,
+:root[data-theme="dark"] .training-variant p,
+:root[data-theme="dark"] .training-ai-review span {
+  color: #e2e8f0;
+}
+
+:root[data-theme="dark"] .training-override,
+:root[data-theme="dark"] .training-mini-list,
+:root[data-theme="dark"] .training-variants {
+  border-top-color: rgba(148, 163, 184, 0.2);
+}
+
+:root[data-theme="dark"] .variant-fill {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #93c5fd;
+}
+
+:root[data-theme="dark"] .training-chip {
+  background: rgba(30, 41, 59, 0.9);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .training-chip.info {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #93c5fd;
+}
+
+:root[data-theme="dark"] .training-chip.ok {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.35);
+  color: #6ee7b7;
+}
+
+:root[data-theme="dark"] .training-chip.warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fcd34d;
+}
+
+:root[data-theme="dark"] .training-chip.danger {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+:root[data-theme="dark"] .training-chip.muted {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #94a3b8;
+}
+
+:root[data-theme="dark"] .training-card-actions {
+  background: rgba(15, 23, 42, 0.92);
+  border-top-color: rgba(148, 163, 184, 0.18);
+}
+
+:root[data-theme="dark"] .mini-action {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
+}
+
+:root[data-theme="dark"] .mini-action.primary {
+  background: linear-gradient(135deg, #2563eb, #6366f1);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .mini-action.danger,
+:root[data-theme="dark"] .mini-action.danger.ghost {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+:root[data-theme="dark"] .training-check input[type="checkbox"],
+:root[data-theme="dark"] .training-toggles input[type="checkbox"] {
+  background: rgba(148, 163, 184, 0.28);
+}
+
+:root[data-theme="dark"] .training-skeleton div {
+  background: linear-gradient(90deg, rgba(30, 41, 59, 0.7), rgba(51, 65, 85, 0.8), rgba(30, 41, 59, 0.7));
 }

@@ -1,5 +1,5 @@
 const DEFAULT_AI_BASE_URL = "https://sub2.sn55.cn/";
-const DEFAULT_AI_API_KEY = "sk-b9d9c696d71c86d875a0379dcbc0eca8e5863884022405bb031d95341951485b";
+const DEFAULT_AI_API_KEY = "";
 const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const DEFAULT_AI_PROVIDER = "sub2";
 const AI_PROVIDER_STORAGE_KEY = "youchat.ai.provider";
@@ -8,7 +8,7 @@ const AI_PRESETS = {
   sub2: {
     label: "sub2 中转",
     baseUrl: DEFAULT_AI_BASE_URL,
-    apiKey: DEFAULT_AI_API_KEY,
+    apiKey: "",
     model: DEFAULT_AI_MODEL,
     authType: "bearer",
     temperature: 0.35
@@ -24,7 +24,7 @@ const AI_PRESETS = {
   codebuddy: {
     label: "CodeBuddy",
     baseUrl: "https://copilot.tencent.com/v2",
-    apiKey: "ck_foknyust454w.9e9umAeuAKEGdz0QlSEtyCl8U4AsQUVEp3OUnARhXw0",
+    apiKey: "",
     model: "deepseek-v3.1",
     authType: "x-api-key",
     temperature: 0.35
@@ -91,6 +91,7 @@ const state = {
   summary: null,
   loading: false,
   aiBusy: false,
+  aiServerKeyProviders: {},
   promptWorksBusy: false,
   promptWorksPreview: null
 };
@@ -104,6 +105,7 @@ function $(id) {
 function init() {
   [
     "toastHost",
+    "trainingThemeToggle",
     "trainingDate",
     "onlyIssues",
     "autoAuditTraining",
@@ -112,6 +114,7 @@ function init() {
     "trainingCount",
     "trainingList",
     "refreshTraining",
+    "cleanupTrainingSkills",
     "sampleTraining",
     "aiAuditCurrent",
     "promptWorksContactLimit",
@@ -128,6 +131,7 @@ function init() {
   el.onlyIssues.checked = state.onlyIssues;
   el.autoAuditTraining.checked = state.autoAudit;
   bindEvents();
+  loadTrainingAiProviders().catch(() => {});
   loadTraining().finally(() => {
     if (state.autoAudit) sampleTrainingReplies({ silent: true });
     refreshAutoAuditTimer();
@@ -136,6 +140,8 @@ function init() {
 
 function bindEvents() {
   el.refreshTraining.addEventListener("click", () => loadTraining({ preserveIndex: true }));
+  el.trainingThemeToggle?.addEventListener("click", toggleTrainingTheme);
+  el.cleanupTrainingSkills?.addEventListener("click", runTrainingSkillsCleanup);
   el.sampleTraining.addEventListener("click", sampleTrainingReplies);
   el.aiAuditCurrent.addEventListener("click", auditCurrentTrainingItemWithAi);
   el.previewPromptWorksImport.addEventListener("click", () => importPromptWorksTraining({ dryRun: true }));
@@ -184,7 +190,7 @@ async function loadTraining(options = {}) {
       const nextIndex = getVisibleItems().findIndex((item) => String(item.id) === String(previousId));
       state.currentIndex = nextIndex >= 0 ? nextIndex : Math.min(state.currentIndex, Math.max(0, getVisibleItems().length - 1));
     }
-    toast("已整理 skill 训练项。");
+    toast("已整理话术训练项。");
   } catch (error) {
     toast(`训练数据加载失败：${error.message}`, true);
     state.items = [];
@@ -204,6 +210,24 @@ function refreshAutoAuditTimer() {
   state.autoAuditTimer = window.setInterval(() => {
     sampleTrainingReplies({ silent: true });
   }, TRAINING_AUTO_AUDIT_INTERVAL_MS);
+}
+
+async function runTrainingSkillsCleanup() {
+  if (!el.cleanupTrainingSkills) return;
+  el.cleanupTrainingSkills.disabled = true;
+  el.cleanupTrainingSkills.textContent = "清理中...";
+  try {
+    const response = await fetch("/local/reply-skills/cleanup", { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok || payload.success === false) throw new Error(payload.message || `HTTP ${response.status}`);
+    toast(payload.message || "话术库已完成清理。");
+    await loadTraining({ preserveIndex: false });
+  } catch (error) {
+    toast(`清理失败：${error.message}`, true);
+  } finally {
+    el.cleanupTrainingSkills.disabled = false;
+    el.cleanupTrainingSkills.textContent = "一键清理脏词";
+  }
 }
 
 async function sampleTrainingReplies(options = {}) {
@@ -363,7 +387,7 @@ function renderTraining() {
   }
 
   if (!items.length) {
-    el.trainingList.innerHTML = '<div class="training-empty">当前没有需要复核的 skill。切到“全部”可以查看已批准或较早的学习记录。</div>';
+    el.trainingList.innerHTML = '<div class="training-empty">当前没有需要复核的话术。切到“全部”可以查看已批准或较早的学习记录。</div>';
     return;
   }
 
@@ -372,7 +396,7 @@ function renderTraining() {
     <div class="training-queue">
       <div class="training-queue-bar">
         <div>
-          <strong>${escapeHtml(item.title || "未命名 skill")}</strong>
+          <strong>${escapeHtml(item.title || "未命名话术")}</strong>
           <span>${escapeHtml(buildQueueMeta(item, items.length))}</span>
         </div>
         <div class="training-queue-actions">
@@ -688,7 +712,7 @@ function renderImageStrip(urls) {
     <div class="training-images">
       ${values.map((url, index) => `
         <a href="${escapeAttr(url)}" target="_blank" rel="noreferrer" title="打开图片 ${index + 1}">
-          <img src="${escapeAttr(getDisplayMediaUrl(url))}" alt="skill 图片 ${index + 1}" loading="lazy" />
+          <img src="${escapeAttr(getDisplayMediaUrl(url))}" alt="话术图片 ${index + 1}" loading="lazy" />
         </a>
       `).join("")}
     </div>
@@ -838,7 +862,7 @@ async function handleTrainingClick(event) {
   if (!card) return;
   const action = actionTarget.dataset.trainingAction;
   if (["delete", "disable", "clear-overrides"].includes(action)) {
-    const ok = window.confirm(action === "delete" ? "确定彻底删除这条学习记录吗？" : action === "disable" ? "确定标记为不再使用吗？" : "确定清空这条 skill 的误学样本吗？");
+    const ok = window.confirm(action === "delete" ? "确定彻底删除这条学习记录吗？" : action === "disable" ? "确定标记为不再使用吗？" : "确定清空这条话术的误学样本吗？");
     if (!ok) return;
   }
   await submitTrainingAction(card, action);
@@ -997,28 +1021,32 @@ function collectPatch(card) {
 async function organizeTrainingItemWithAi(card, item) {
   if (state.aiBusy) return;
   const aiConfig = getTrainingAiConfig();
-  if (!aiConfig.apiKey) {
+  const hasServerKey = Boolean(state.aiServerKeyProviders?.[aiConfig.providerId]);
+  if (!aiConfig.apiKey && !hasServerKey) {
     toast("AI 密钥为空，先在工作台右上角 AI 设置里配置。", true);
     return;
   }
 
   state.aiBusy = true;
   setCardBusy(card, true);
+  const controller = new AbortController();
+  const timeoutTimer = window.setTimeout(() => controller.abort(), 45000);
   try {
     const response = await fetch("/ai/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         ...aiConfig,
         messages: [
           {
             role: "system",
             content: [
-              "你是悠聊客服 skill 训练助手。",
-              "请把相似客户问题、人工回复变体和当前入库话术整理成一个稳定 skill。",
+              "你是悠聊客服话术库训练助手。",
+              "请把相似客户问题、人工回复变体和当前入库话术整理成一条精准稳定的标准话术。",
               "不要编造订单、余额、返利状态或后台查询结果。",
               "客户只发订单号时，不要把订单号本身作为关键词；要识别平台和回复类型，例如 抖音订单、订单未提示、客户发订单号。",
-              "疑似广告、无关推广、客服礼貌性短回复，不应启用为 skill，可以设置 noReply 或在 note 里说明建议删除。",
+              "疑似广告、无关推广、客服礼貌性短回复，不应启用为话术，可以设置 noReply 或在 note 里说明建议删除。",
               "如果这是后续追问，不要覆盖首次答复流程；把建议写成适合当前阶段的引导。",
               "只返回 JSON 对象，字段为 title、platformKey、intentKey、keywords、samples、replyText、note、allowAutoReply、noReply。keywords 和 samples 返回数组。"
             ].join("\n")
@@ -1038,8 +1066,12 @@ async function organizeTrainingItemWithAi(card, item) {
     applyAiTrainingPatch(card, patch);
     toast("AI 已整理为候选话术，请确认后保存。");
   } catch (error) {
-    toast(`AI 整理失败：${error.message}`, true);
+    const msg = error?.name === "AbortError"
+      ? "AI 整理请求超时，请稍后重试"
+      : (getMessage(error) || String(error?.message || "请求失败"));
+    toast(`AI 整理失败：${msg}`, true);
   } finally {
+    window.clearTimeout(timeoutTimer);
     state.aiBusy = false;
     setCardBusy(card, false);
   }
@@ -1095,14 +1127,35 @@ function applyAiTrainingPatch(card, patch) {
   if (noReply && typeof patch.noReply === "boolean") noReply.checked = patch.noReply;
 }
 
+async function loadTrainingAiProviders() {
+  try {
+    const response = await fetch("/ai/providers", { cache: "no-store" });
+    const payload = parsePayload(await response.text());
+    if (!response.ok || !payload?.providers) return;
+    const serverKeyFlags = {};
+    Object.entries(payload.providers).forEach(([id, preset]) => {
+      if (!preset || typeof preset !== "object") return;
+      serverKeyFlags[id] = Boolean(preset.hasKey);
+      if (AI_PRESETS[id]) {
+        const { hasKey, apiKey, ...rest } = preset;
+        AI_PRESETS[id] = { ...AI_PRESETS[id], ...rest, apiKey: "" };
+      }
+    });
+    state.aiServerKeyProviders = serverKeyFlags;
+  } catch {
+    // Ignore optional provider probe failure.
+  }
+}
+
 function getTrainingAiConfig() {
   const providerId = localStorage.getItem(AI_PROVIDER_STORAGE_KEY) || DEFAULT_AI_PROVIDER;
   const storedProviders = parsePayload(localStorage.getItem(AI_PROVIDER_SETTINGS_STORAGE_KEY) || "{}") || {};
   const stored = storedProviders?.[providerId] || {};
   const preset = AI_PRESETS[providerId] || AI_PRESETS.sub2;
   return {
+    providerId,
     baseUrl: stored.baseUrl || preset.baseUrl,
-    apiKey: stored.apiKey || preset.apiKey,
+    apiKey: stored.apiKey || preset.apiKey || "",
     model: stored.model || preset.model,
     authType: stored.authType || preset.authType,
     temperature: Number.isFinite(Number(stored.temperature)) ? Number(stored.temperature) : preset.temperature
@@ -1134,8 +1187,20 @@ function parseAiTrainingPatch(text) {
   return { replyText: raw };
 }
 
+function toggleTrainingTheme() {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("youchat.theme", next);
+  if (next === "dark") document.documentElement.dataset.theme = "dark";
+  else delete document.documentElement.dataset.theme;
+  toast(next === "dark" ? "已切换至星夜极光暗黑主题。" : "已切换至极光琉璃浅色主题。");
+}
+
 function getAiMessageText(payload) {
-  return String(payload?.choices?.[0]?.message?.content || payload?.choices?.[0]?.delta?.content || payload?.message || "");
+  const raw = payload?.choices?.[0]?.message?.content ?? payload?.choices?.[0]?.delta?.content ?? payload?.output_text ?? payload?.message ?? "";
+  if (Array.isArray(raw)) {
+    return raw.map((b) => (typeof b === "string" ? b : b?.text || b?.content || "")).filter(Boolean).join("\n");
+  }
+  return String(raw || "");
 }
 
 function splitLines(value) {
@@ -1154,7 +1219,7 @@ function setCardBusy(card, busy) {
 
 function actionLabel(action) {
   const map = {
-    approve: "已保存并启用这条 skill。",
+    approve: "已保存并启用这条话术。",
     optimize: "已保存修改，并进入下一条。",
     "needs-review": "已保留在待处理队列，并进入下一条。",
     disable: "已标记为不再使用。",
@@ -1215,8 +1280,42 @@ function parsePayload(text) {
   }
 }
 
-function getMessage(payload) {
-  return payload?.message || payload?.error?.message || payload?.error || "";
+function getMessage(payload, seen = null) {
+  if (!payload) return "";
+  if (typeof payload === "string") return payload.trim();
+  if (typeof payload !== "object") return "";
+  const visited = seen || new Set();
+  if (visited.has(payload)) return "";
+  visited.add(payload);
+
+  for (const key of ["message", "msg", "error_msg", "detail"]) {
+    const val = payload[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (val && typeof val === "object") {
+      const nested = getMessage(val, visited);
+      if (nested) return nested;
+    }
+  }
+  if (payload.error) {
+    if (typeof payload.error === "string" && payload.error.trim()) return payload.error.trim();
+    if (typeof payload.error === "object") {
+      const nested = getMessage(payload.error, visited);
+      if (nested) return nested;
+      try {
+        const serialized = JSON.stringify(payload.error);
+        if (serialized && serialized !== "{}" && serialized !== "[]") return serialized.slice(0, 180);
+      } catch {
+        // Ignore serialization failure.
+      }
+    }
+  }
+  if (payload.data && typeof payload.data === "object") {
+    for (const key of ["msg", "message", "error_msg", "detail", "error"]) {
+      const nested = getMessage(payload.data[key], visited);
+      if (nested) return nested;
+    }
+  }
+  return "";
 }
 
 function escapeHtml(value) {
