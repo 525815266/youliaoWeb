@@ -159,3 +159,113 @@ test("campaign guide uploads the compressed JPEG with matching name and MIME", a
   assert.equal(state.guideImageUrl, "https://storage.test/guide.jpg");
   assert.ok(fs.statSync(path.join(__dirname, "../public/assets/campaign-influencer-floor-guide-upload.jpg")).size < 700 * 1024);
 });
+
+test("oss-uploader uses fresh sockets, fails over from stalled Qiniu endpoint, fast-fails 451 arrears, and recovers 614", async (t) => {
+  const http = require("node:http");
+  const { uploadOssWithFailover, buildOssEndpointCandidates } = require("../lib/oss-uploader");
+
+  // Candidate list includes Qiniu z0 failover clusters cleanly
+  const qiniuCandidates = buildOssEndpointCandidates("https://upload.qiniup.com/", { qnToken: "tok" });
+  assert.equal(qiniuCandidates[0], "https://upload.qiniup.com/");
+  assert.ok(qiniuCandidates.includes("https://upload-z0.qiniup.com/"));
+  assert.ok(qiniuCandidates.includes("https://up-z0.qiniup.com/"));
+
+  // Server 1 stalls completely; Server 2 accepts multipart payload and echoes uploaded key
+  let server1Hits = 0;
+  let server2Body = Buffer.alloc(0);
+  const openSockets = new Set();
+  const s1 = http.createServer((req, _res) => {
+    server1Hits += 1;
+    req.resume();
+    // Intentionally never respond to simulate hung Qiniu VIP
+  });
+  s1.on("connection", (sock) => {
+    openSockets.add(sock);
+    sock.once("close", () => openSockets.delete(sock));
+  });
+
+  let server2Mode = "ok";
+  const s2 = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      server2Body = Buffer.concat(chunks);
+      if (server2Mode === "451") {
+        res.writeHead(451, { "Content-Type": "application/xml" });
+        res.end("<Message>account is arrears</Message>");
+        return;
+      }
+      if (server2Mode === "614") {
+        res.writeHead(614, { "Content-Type": "application/json" });
+        res.end('{"error":"file exists"}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"hash":"ok","key":"abc.jpg"}');
+    });
+  });
+
+  await Promise.all([
+    new Promise((resolve) => s1.listen(0, "127.0.0.1", resolve)),
+    new Promise((resolve) => s2.listen(0, "127.0.0.1", resolve))
+  ]);
+  t.after(() => {
+    for (const sock of openSockets) sock.destroy();
+    s1.close();
+    s2.close();
+  });
+
+  const u1 = `http://127.0.0.1:${s1.address().port}/`;
+  const u2 = `http://127.0.0.1:${s2.address().port}/`;
+
+  // 1. Stalled server 1 times out fast -> fails over to server 2 -> succeeds
+  const resOk = await uploadOssWithFailover({
+    primaryEndpoint: u1,
+    endpointsOverride: [u1, u2],
+    config: { qnToken: "tok-1" },
+    objectKey: "abc.jpg",
+    fileName: "abc.jpg",
+    contentType: "image/jpeg",
+    buffer: Buffer.from("JPEGDATA"),
+    attemptTimeoutMs: 250,
+    totalTimeoutMs: 5000
+  });
+  assert.equal(server1Hits, 1);
+  assert.equal(resOk.ok, true);
+  assert.equal(resOk.status, 200);
+  assert.equal(resOk.attempts.length, 2);
+  assert.ok(server2Body.toString("utf8").includes("tok-1"));
+  assert.ok(server2Body.toString("utf8").includes("JPEGDATA"));
+
+  // 2. HTTP 451 billing arrears fast-fails on first hit without retrying next endpoint
+  server2Mode = "451";
+  const res451 = await uploadOssWithFailover({
+    primaryEndpoint: u2,
+    endpointsOverride: [u2, u1],
+    config: { txHostUrl: u2, txPolicy: "p", txQak: "k", txQkeyTime: "1;2", txQsignature: "s" },
+    objectKey: "cos.jpg",
+    fileName: "cos.jpg",
+    contentType: "image/jpeg",
+    buffer: Buffer.from("COS"),
+    attemptTimeoutMs: 500
+  });
+  assert.equal(res451.ok, false);
+  assert.equal(res451.status, 451);
+  assert.equal(res451.retryable, false);
+  assert.equal(res451.attempts.length, 1);
+
+  // 3. Qiniu HTTP 614 ("file exists") recovers when verifyExistingUrl confirms object is live
+  server2Mode = "614";
+  const res614 = await uploadOssWithFailover({
+    primaryEndpoint: u2,
+    endpointsOverride: [u2],
+    config: { qnToken: "tok-614" },
+    objectKey: "abc.jpg",
+    fileName: "abc.jpg",
+    contentType: "image/jpeg",
+    buffer: Buffer.from("JPEGDATA"),
+    verifyExistingUrl: async () => true
+  });
+  assert.equal(res614.ok, true);
+  assert.equal(res614.status, 200);
+});

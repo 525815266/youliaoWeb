@@ -1,10 +1,19 @@
 node_modules/
+desktop/node_modules/
+desktop/dist/
+alimama-helper/node_modules/
+alimama-helper/dist/
 .env
 .env.local
 .env.*.local
 config/ai-providers.json
+config/operator-bridge.json
+config/alimama-bridge.json
+data/alimama-bridge-state.json
+data/taobao-bind-guard.json
 data/reply-skills.json
 data/campaign-commission-scan.json
+data/focus-watermarks.json
 logs/api-capture.ndjson
 logs/api-capture.ndjson.*
 .youchat-patch-backups/
@@ -14,6 +23,10 @@ __pycache__/
 
 # 一次性 NAS 调试探针（含明文密码，切勿提交）
 scripts/_fnos_*.py
+scripts/_layout_diag.mjs
+scripts/_tray_diag.mjs
+reports/_uicheck/
+tools/youzai-withdrawal-risk/
 *.log
 *.tmp
 *.temp

@@ -24,6 +24,8 @@ EXCLUDED_DIRS = {
     "reports",
     "logs",
     "deploy-dist",
+    "desktop",
+    "alimama-helper",
     "__pycache__",
 }
 EXCLUDED_FILES = {
@@ -37,8 +39,12 @@ EXCLUDED_FILES = {
 }
 EXCLUDED_RELATIVE_PATHS = {
     "config/ai-providers.json",
+    "config/operator-bridge.json",
+    "config/alimama-bridge.json",
     "data/reply-skills.json",
     "data/campaign-commission-scan.json",
+    "data/focus-watermarks.json",
+    "data/taobao-bind-guard.json",
     "logs/api-capture.ndjson",
 }
 EXCLUDED_PATTERNS = ("*.log", "*.tmp", "*.temp", "*.tar", "*.tar.gz", "*.zip", "_fnos_*.py", "*.pyc")

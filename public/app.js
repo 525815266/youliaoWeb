@@ -28,6 +28,10 @@ const SIGNALR_START_TIMEOUT_MS = 12000;
 const SERVER_SIGNALR_ONLINE_REFRESH_MS = 60000;
 const RECONNECT_LOGIN_REDIRECT_MS = 300000;
 const RECONNECT_LOG_LIMIT = 8;
+const LOGIN_CONNECT_OPTIONS_TIMEOUT_MS = 10000;
+const LOGIN_SOFT_AUTH_TIMEOUT_MS = 3500;
+const LOGIN_STRICT_AUTH_TIMEOUT_MS = 12000;
+const LOGIN_SIGNALR_WAIT_TIMEOUT_MS = 8000;
 const AI_PRESETS = {
   sub2: {
     label: "sub2 中转",
@@ -36,7 +40,7 @@ const AI_PRESETS = {
     model: DEFAULT_AI_MODEL,
     authType: "bearer",
     temperature: DEFAULT_AI_TEMPERATURE,
-    modelOptions: ["gpt-5.4-mini", "gpt-4.1", "gpt-4o-mini"]
+    modelOptions: ["gpt-6-luna", "gpt-5.6-luna", "gpt-6-sol", "gpt-5.4-mini"]
   },
   deepseek: {
     label: "DeepSeek 官方",
@@ -84,20 +88,20 @@ const SKILL_PLATFORM_DEFS = [
   {
     key: "taobao",
     label: "淘宝/天猫",
-    aliases: ["淘宝", "天猫", "taobao", "tmall", "alicdn", "tbopen"],
-    orderPatterns: [/^\d{16,20}$/]
+    aliases: ["淘宝", "天猫", "taobao", "tmall", "alicdn", "tbopen", "e.tb.cn", "m.tb.cn", "tb.cn"],
+    orderPatterns: [/^[234]\d{17,18}$/, /^\d{16,20}$/]
   },
   {
     key: "jd",
     label: "京东",
-    aliases: ["京东", "jd", "jdmobile", "openapp.jdmobile"],
-    orderPatterns: [/^\d{10,20}$/]
+    aliases: ["京东", "jd", "jdmobile", "openapp.jdmobile", "3.cn"],
+    orderPatterns: [/^\d{11,15}$/]
   },
   {
     key: "pdd",
     label: "拼多多",
     aliases: ["拼多多", "pdd", "多多", "yangkeduo", "pinduoduo"],
-    orderPatterns: [/^\d{8}-\d{4,}$/]
+    orderPatterns: [/^\d{6,8}-\d{10,16}$/]
   },
   {
     key: "vip",
@@ -120,13 +124,13 @@ const SKILL_PLATFORM_DEFS = [
   {
     key: "douyin",
     label: "抖音",
-    aliases: ["抖音", "抖店", "抖音小店", "douyin", "iesdouyin", "aweme"],
-    orderPatterns: [/^5\d{18}$/]
+    aliases: ["抖音", "抖店", "抖音小店", "douyin", "v.douyin.com", "iesdouyin", "aweme", "精选联盟", "抖音商城"],
+    orderPatterns: [/^69\d{17}$/, /^68\d{17}$/, /^5\d{18}$/]
   },
   {
     key: "kuaishou",
     label: "快手",
-    aliases: ["快手", "kuaishou", "kwai", "gifshow"],
+    aliases: ["快手", "kuaishou", "kwai", "gifshow", "ksurl.cn"],
     orderPatterns: []
   }
 ];
@@ -246,6 +250,7 @@ const CONTACT_LIST_HISTORY_AUTOLOAD_THRESHOLD = 220;
 const HISTORY_PAGE_SIZE = 20;
 const DETAIL_PAGE_SIZE = 20;
 const READ_STATE_STORAGE_KEY = "youchat.readContactState";
+const FOCUS_WATERMARK_STORAGE_KEY = "youchat.focusWatermarks.v1";
 const CLEARED_CONTACTS_STORAGE_KEY = "youchat.clearedContactState";
 const CONTACT_LIST_ACCOUNT_IDS_STORAGE_KEY = "youchat.contactListAccountIds";
 const CLIENT_PAUSED_STORAGE_KEY = "youchat.client.paused";
@@ -408,6 +413,7 @@ const state = {
   aiGenerating: false,
   aiSuggestion: null,
   aiSuggestions: [],
+  aiCopilotCollapsed: localStorage.getItem("youchat.ai.copilotCollapsed") === "true",
   aiSuggestionToneIndex: 0,
   aiOptimizeTimer: null,
   aiOptimizeKey: "",
@@ -431,9 +437,10 @@ const state = {
   campaignSkillScanning: false,
   campaignSkillSaving: false,
   skillKeyword: "",
-  skillCategory: SKILL_CATEGORY_CURRENT,
+  historyKeyword: "",
+  skillCategory: SKILL_CATEGORY_ALL,
   skillAutoReply: localStorage.getItem("youchat.skill.autoReply") === "true",
-  skillAutoLearn: localStorage.getItem("youchat.skill.autoLearn") !== "false",
+  skillAutoLearn: localStorage.getItem("youchat.skill.autoLearn") === "true",
   skillAutoSending: false,
   sendingMessage: false,
   sendingStage: "",
@@ -448,6 +455,9 @@ const state = {
   listTab: "current",
   activeTool: "user",
   mobilePanel: "list",
+  toolPaneCollapsed: localStorage.getItem("youchat.ui.toolCollapsed") === "true",
+  slashMenu: { open: false, query: "", items: [], activeIndex: 0 },
+  commandPalette: { open: false, query: "", items: [], activeIndex: 0 },
   contacts: [],
   contactListPage: 1,
   contactListSnapshotId: "",
@@ -478,6 +488,24 @@ const state = {
   orderPage: 1,
   orderContactId: null,
   hideRebate: false,
+  orderAbnormalOnly: false,
+  orderAbnormalSubFilter: "all",
+  orderScanCache: {},
+  orderScanning: false,
+  orderScanProgress: "",
+  orderScanRunId: 0,
+  highlightedOrderNo: "",
+  orderLookupNotice: null,
+  orderLookupAiResult: null,
+  orderLookupAiLoading: false,
+  orderHydrateMeta: {},
+  orderHydrateTimer: null,
+  operatorBridgeStatus: null,
+  alimamaBridgeStatus: null,
+  alimamaLookupLoading: false,
+  alimamaLookupResults: null,
+  alimamaDiagnoseLoading: false,
+  alimamaDiagnoseResults: null,
   contactInfo: null,
   contactInfoContactId: null,
   userTypeOptions: [],
@@ -535,6 +563,7 @@ const state = {
     page: 1,
     total: 0,
     unread: 0,
+    unreadOnly: false,
     msgType: "",
     warnType: "",
     eventType: "",
@@ -588,6 +617,19 @@ const state = {
   serverSignalRKey: "",
   serverSignalRLastRegisteredAt: 0,
   serverSignalRResolvedApiBase: "",
+  contactFilter: "all",
+  contactChannelFilter: "all",
+  contactSortMode: "default",
+  globalContactSearch: false,
+  redMsgSoundEnabled: localStorage.getItem("youchat.sound.red") !== "false",
+  plainMsgSoundEnabled: localStorage.getItem("youchat.sound.plain") === "true",
+  sessionDevices: [],
+  campaignStatusFilter: "actionable",
+  campaignConfigOpen: false,
+  databaseModalTab: "repair",
+  aiIntentLabel: "",
+  unrepliedContactIds: new Set(),
+  sseConnected: false,
   reconnect: {
     visible: false,
     startedAt: 0,
@@ -603,6 +645,13 @@ const state = {
 };
 
 const el = {};
+const focusNavigator = typeof window !== "undefined" && window.YouChatFocusNavigator?.createFocusNavigator
+  ? window.YouChatFocusNavigator.createFocusNavigator()
+  : null;
+const eventStream = typeof window !== "undefined" && window.YouChatDesktopBridge?.createEventStreamManager
+  ? window.YouChatDesktopBridge.createEventStreamManager()
+  : null;
+let sseRefreshTimer = null;
 let refreshTimer = null;
 let scrollRequestId = 0;
 let contactListLoadToken = 0;
@@ -633,7 +682,8 @@ async function boot() {
     "rememberAccount",
     "connectButton",
     "togglePassword",
-    "backStep",
+    "accountPresetBtn",
+    "accountPresetsMenu",
     "versionNote",
     "returnLogin",
     "clientBackendButton",
@@ -643,7 +693,10 @@ async function boot() {
     "clientNoticeBadge",
     "clientSettingsButton",
     "clientSettingsMenu",
+    "clientCampaignMenuText",
     "clientPauseMenuText",
+    "clientCloseMenuItem",
+    "campaignTopChip",
     "aiSettingsButton",
     "aiSettingsOverlay",
     "aiSettingsPanel",
@@ -661,29 +714,55 @@ async function boot() {
     "aiTemperature",
     "resetAiSettings",
     "connectionState",
+    "topbarUrgencySummary",
     "operatorName",
     "conversationCount",
+    "contactSortBtn",
     "friendRequests",
     "friendRequestBadge",
     "refreshContacts",
     "search",
+    "clearContactSearch",
+    "searchGlobalContacts",
+    "contactFilterBar",
+    "contactChannelBar",
     "contactList",
+    "toolContextStrip",
     "activeAvatar",
     "activeTitle",
     "activeMeta",
+    "focusNavPill",
+    "focusJumpButton",
+    "focusNavText",
+    "focusPrevBtn",
+    "focusNextBtn",
+    "focusAckBtn",
     "mobileBackToList",
     "mobileOpenTools",
     "mobileBackToChat",
+    "mobileNavBar",
+    "mobileNavUnreadBadge",
+    "mobileNavFocusBadge",
+    "mobileNavToolBadge",
+    "mobileToolTitle",
+    "mobileQuickAbnormalBtn",
+    "mobileComposerToolsToggle",
+    "mobileQuickImageBtn",
+    "mobileQuickAiBtn",
     "toolDrawerScrim",
     "messageList",
     "replyText",
     "refreshMessages",
     "aiSuggestionCard",
     "aiSuggestionTitle",
+    "aiIntentBadge",
+    "aiSuggestionTabs",
+    "aiCollapsedPreview",
     "aiSuggestionText",
     "applyAiSuggestion",
     "sendAiSuggestion",
     "refreshAiSuggestion",
+    "toggleAiCopilotCollapse",
     "closeAiSuggestion",
     "draftImageTray",
     "sendMode",
@@ -691,7 +770,6 @@ async function boot() {
     "useAi",
     "aiSuggest",
     "optimizeDraft",
-    "optimizeDraftInline",
     "emojiTool",
     "superCommandTool",
     "imageTool",
@@ -703,10 +781,12 @@ async function boot() {
     "emojiPopover",
     "quickReplyTool",
     "orderTool",
+    "abnormalOrderTool",
     "skillReplyTool",
     "withdrawRiskSignal",
     "redOnly",
     "accessIn",
+    "inviteScore",
     "transferAi",
     "toolContent",
     "toolModalOverlay",
@@ -724,20 +804,54 @@ async function boot() {
     "linkPreviewOpen",
     "linkPreviewCopy",
     "linkPreviewClose",
+    "commandPaletteBtn",
+    "toggleToolPaneBtn",
+    "scrollBottomBtn",
+    "slashMenuPopover",
+    "commandPaletteOverlay",
+    "commandPaletteInput",
+    "commandPaletteList",
+    "themeToggleButton",
     "toastHost"
   ].forEach((id) => {
     el[id] = $(id);
   });
 
+  initThemePreference();
+  applyToolPaneCollapsed();
+  initPaneSplitters();
+  if (el.clientCloseMenuItem && !window.YouChatDesktopBridge?.isDesktop?.()) {
+    el.clientCloseMenuItem.classList.add("is-hidden");
+  }
   await applyServerRuntimeConfig();
   hydrateLoginFields();
+  renderAccountPresetsMenu();
   applyAiProviderState();
   hydrateAiSettingsFields();
   hydrateComposerFields();
   bindEvents();
+  syncCampaignTabVisibility();
   renderAll();
   loadReplySkills();
   loadAiProviderPresetsFromServer();
+  loadOperatorBridgeStatus({ silent: true });
+  loadAlimamaBridgeStatus({ silent: true });
+  if (typeof window !== "undefined" && window.YouChatDesktop?.onScreenshotReady) {
+    window.YouChatDesktop.onScreenshotReady((dataUrl) => {
+      if (!dataUrl || !isWorkbenchActive()) return;
+      try {
+        const file = dataUrlToFile(dataUrl, `screenshot-${Date.now()}.png`);
+        if (state.activeContact && el.replyText) {
+          insertInlineImagesAtCursor([file]);
+          toast("桌面截图已插入输入框。");
+        } else {
+          addDraftImages([file], "截图");
+        }
+      } catch (err) {
+        toast(`接收截图失败：${err.message}`, true);
+      }
+    });
+  }
 }
 
 async function applyServerRuntimeConfig() {
@@ -745,6 +859,19 @@ async function applyServerRuntimeConfig() {
     const response = await fetch("/health", { cache: "no-store" });
     if (!response.ok) return;
     const payload = await response.json();
+    if (payload?.campaignSkill) {
+      applyCampaignSkillPayload({
+        settings: {
+          ...(state.campaignSkill?.settings || {}),
+          globalEnabled: Boolean(payload.campaignSkill.globalEnabled),
+          enabled: Boolean(payload.campaignSkill.enabled)
+        },
+        runtime: {
+          running: Boolean(payload.campaignSkill.running),
+          progress: payload.campaignSkill.progress || null
+        }
+      });
+    }
     const configuredBase = String(payload?.browserApiBase || "").trim();
     if (!configuredBase) return;
     const normalized = normalizeApiBase(configuredBase);
@@ -761,13 +888,18 @@ function bindEvents() {
   el.loginForm.addEventListener("submit", connect);
   el.reconnectManualLogin.addEventListener("click", handleReconnectManualLogin);
   el.togglePassword.addEventListener("click", togglePassword);
-  el.backStep.addEventListener("click", () => toast("当前先按客户端连接页处理，场景选择页后续可补。"));
-  el.versionNote.addEventListener("click", () => toast("Web 二开版已改为读取真实悠聊接口数据。"));
+  el.accountPresetBtn?.addEventListener("click", toggleAccountPresetsMenu);
+  el.accountPresetsMenu?.addEventListener("click", handleAccountPresetPick);
+  el.connectionState?.addEventListener("click", showSessionDevicesModal);
+  el.versionNote.addEventListener("click", () => toast("悠聊工作台 v2.0 · 支持 Web 与桌面端同时在线、AI 副驾与焦点循环定位。"));
   el.returnLogin.addEventListener("click", showLogin);
   el.clientBackendButton.addEventListener("click", openStatsBackend);
   el.clientGlobalSearchButton.addEventListener("click", showGlobalSearchModal);
   el.clientStatsButton.addEventListener("click", showClientStatsModal);
   el.clientNoticeButton.addEventListener("click", showClientNoticeModal);
+  el.commandPaletteBtn?.addEventListener("click", () => openCommandPalette());
+  el.toggleToolPaneBtn?.addEventListener("click", toggleToolPaneCollapsed);
+  el.themeToggleButton?.addEventListener("click", toggleThemePreference);
   el.clientSettingsButton.addEventListener("click", toggleClientSettingsMenu);
   el.clientSettingsMenu.addEventListener("click", handleClientSettingsMenuClick);
   el.aiSettingsButton.addEventListener("click", showAiSettings);
@@ -781,20 +913,53 @@ function bindEvents() {
   el.fetchAiModels.addEventListener("click", fetchAiModelsForActiveProvider);
   el.resetAiSettings.addEventListener("click", resetAiSettings);
   el.friendRequests.addEventListener("click", showFriendRequestsDialog);
+  el.contactSortBtn?.addEventListener("click", toggleContactSortMode);
   el.refreshContacts.addEventListener("click", loadContacts);
   el.refreshMessages.addEventListener("click", () => loadMessages(1, "replace", { keepPosition: true }));
-  el.search.addEventListener("input", debounce(loadContacts, 350));
+  el.search.addEventListener("input", () => {
+    el.clearContactSearch?.classList.toggle("is-hidden", !el.search.value.trim());
+  });
+  el.search.addEventListener("input", debounce(handleContactSearchInput, 350));
+  el.clearContactSearch?.addEventListener("click", clearContactSearchInput);
+  el.searchGlobalContacts?.addEventListener("click", toggleGlobalContactSearch);
+  el.contactFilterBar?.addEventListener("click", handleContactFilterClick);
+  el.contactChannelBar?.addEventListener("click", handleContactChannelClick);
+  el.topbarUrgencySummary?.addEventListener("click", handleTopbarUrgencyClick);
+  el.toolContextStrip?.addEventListener("click", handleToolContextStripClick);
+  const handleFocusPillStep = (mode) => {
+    const contactId = getContactId(state.activeContact);
+    const summary = contactId && el.messageList && focusNavigator
+      ? focusNavigator.getSummary(contactId, el.messageList)
+      : { pendingTotal: 0 };
+    const scope = summary.pendingTotal > 0 ? "pending" : "all";
+    jumpFocusInActiveContact(mode, { scope });
+  };
+  el.focusJumpButton?.addEventListener("click", () => handleFocusPillStep("next"));
+  el.focusPrevBtn?.addEventListener("click", () => handleFocusPillStep("next"));
+  el.focusNextBtn?.addEventListener("click", () => handleFocusPillStep("prev"));
+  el.focusAckBtn?.addEventListener("click", () => {
+    commitActiveContactFocusWatermark({ acknowledgeAll: true, updateDom: true });
+    toast("已标记当前会话重点消息为已看（多端已同步）");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      commitActiveContactFocusWatermark({ includeVisible: true, keepalive: true });
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    commitActiveContactFocusWatermark({ includeVisible: true, keepalive: true });
+  });
   el.sendText.addEventListener("click", sendText);
   el.useAi.addEventListener("click", () => useAiSuggestion());
   el.applyAiSuggestion.addEventListener("click", () => useAiSuggestion());
   el.sendAiSuggestion.addEventListener("click", sendCurrentSuggestion);
   el.refreshAiSuggestion.addEventListener("click", refreshAiSuggestion);
+  el.toggleAiCopilotCollapse?.addEventListener("click", toggleAiCopilotCollapse);
   el.closeAiSuggestion.addEventListener("click", clearAiSuggestion);
   el.aiSuggestionCard.addEventListener("click", handleAiSuggestionClick);
   el.draftImageTray.addEventListener("click", handleDraftImageClick);
   el.aiSuggest.addEventListener("click", generateAiWithRelay);
   el.optimizeDraft?.addEventListener("click", requestDraftOptimizeFromComposer);
-  el.optimizeDraftInline?.addEventListener("click", requestDraftOptimizeFromComposer);
   el.withdrawRiskSignal?.addEventListener("click", handleWithdrawRiskSignalClick);
   el.replyText.addEventListener("input", handleReplyInput);
   el.replyText.addEventListener("keydown", handleReplyKeydown);
@@ -830,6 +995,7 @@ function bindEvents() {
   el.linkPreviewCopy.addEventListener("click", copyActiveLinkPreviewUrl);
   el.quickReplyTool.addEventListener("click", () => setToolTab("quick"));
   el.orderTool.addEventListener("click", () => setToolTab("order"));
+  el.abnormalOrderTool?.addEventListener("click", openAbnormalOrdersView);
   el.skillReplyTool.addEventListener("click", () => setToolTab("skill"));
   el.redOnly.addEventListener("change", () => {
     state.messageHasMore = false;
@@ -839,21 +1005,38 @@ function bindEvents() {
     });
   });
   el.accessIn.addEventListener("click", accessIn);
+  el.inviteScore?.addEventListener("click", inviteContactScore);
   el.transferAi.addEventListener("click", transferAi);
   el.mobileBackToList?.addEventListener("click", () => setMobilePanel("list"));
   el.mobileOpenTools?.addEventListener("click", () => {
-    if (isMobileWorkbench()) setMobilePanel("tool");
-    else toggleToolDrawer();
+    if (isMobileWorkbench()) {
+      setMobilePanel("tool");
+      loadToolDataForActiveTab();
+    } else {
+      toggleToolDrawer();
+    }
   });
   el.mobileBackToChat?.addEventListener("click", () => {
     if (isMobileWorkbench()) setMobilePanel("chat");
     else toggleToolDrawer(false);
   });
+  el.mobileQuickAbnormalBtn?.addEventListener("click", openAbnormalOrdersView);
+  el.mobileNavBar?.addEventListener("click", handleMobileNavClick);
+  initMobileViewportAndGestures();
   el.toolDrawerScrim?.addEventListener("click", () => toggleToolDrawer(false));
   el.toolContent.addEventListener("click", handleToolClick);
+  el.toolContent.addEventListener("input", handleToolInput);
   el.toolContent.addEventListener("keydown", handleToolKeydown);
   el.messageList.addEventListener("click", handleMessageListClick);
   el.messageList.addEventListener("scroll", handleMessageListScroll);
+  el.scrollBottomBtn?.addEventListener("click", () => scrollElementToBottom(el.messageList, { force: true, watchImages: true }));
+  el.slashMenuPopover?.addEventListener("click", handleSlashMenuClick);
+  el.commandPaletteOverlay?.addEventListener("click", (event) => {
+    if (event.target === el.commandPaletteOverlay) closeCommandPalette();
+  });
+  el.commandPaletteInput?.addEventListener("input", handleCommandPaletteInput);
+  el.commandPaletteInput?.addEventListener("keydown", handleCommandPaletteKeydown);
+  el.commandPaletteList?.addEventListener("click", handleCommandPaletteClick);
   el.contactList.addEventListener("focusin", () => {
     state.contactListKeyboardActive = true;
   });
@@ -870,19 +1053,69 @@ function bindEvents() {
   document.addEventListener("error", handleAvatarImageError, true);
   document.addEventListener("click", closeContextMenu);
   document.addEventListener("click", handleContactListFocusOutside);
+  document.addEventListener("click", closeAccountPresetsMenuOnOutside);
   document.addEventListener("click", closeClientSettingsMenuOnOutside);
   document.addEventListener("click", closeEmojiOnOutside);
   window.addEventListener("resize", () => {
     closeContextMenu();
     closeEmojiPopover();
+    closeSlashMenu();
     updateMobilePanelState();
   });
   document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k" && isWorkbenchActive()) {
+      event.preventDefault();
+      if (state.commandPalette.open) closeCommandPalette();
+      else openCommandPalette();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "\\" || event.code === "Backslash") && isWorkbenchActive()) {
+      event.preventDefault();
+      toggleToolPaneCollapsed();
+      return;
+    }
+    if (event.altKey && !event.ctrlKey && !event.metaKey && ["1", "2", "3"].includes(event.key) && isWorkbenchActive() && state.aiSuggestions?.length) {
+      const idx = Number(event.key) - 1;
+      if (state.aiSuggestions[idx]) {
+        event.preventDefault();
+        state.aiSuggestion = state.aiSuggestions[idx];
+        renderAiSuggestionCard();
+        toast(`已切换至候选 ${idx + 1}`);
+        return;
+      }
+    }
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "o" && isWorkbenchActive()) {
+      event.preventDefault();
+      openAbnormalOrdersView();
+      return;
+    }
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "r" && isWorkbenchActive()) {
+      event.preventDefault();
+      if (state.aiSuggestions?.length) refreshAiSuggestion();
+      else generateAiWithRelay();
+      return;
+    }
+    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown") && isWorkbenchActive()) {
+      event.preventDefault();
+      jumpFocusInActiveContact(event.key === "ArrowUp" ? "next" : "prev", {
+        scope: event.shiftKey ? "all" : "pending"
+      });
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "p" && isWorkbenchActive()) {
+      event.preventDefault();
+      requestDraftOptimizeFromComposer();
+      return;
+    }
     if (handleGlobalContactListKeydown(event)) return;
     if (event.key === "Escape") {
+      closeSlashMenu();
+      closeCommandPalette();
+      closeAccountPresetsMenu();
       closeContextMenu();
       closeClientSettingsMenu();
       closeEmojiPopover();
+      closeFriendRequestsDialog();
       closeToolModal();
       closeLinkPreview();
       hideAiSettings();
@@ -898,9 +1131,50 @@ function bindEvents() {
       const nextTab = button.dataset.listTab;
       const hasUnread = getListUnreadCount(nextTab) > 0;
       const sameTab = nextTab === state.listTab;
-      if (sameTab && hasUnread) {
-        await jumpToUnreadInActiveList(nextTab);
-        return;
+      if (sameTab && nextTab === "current") {
+        const activeId = getContactId(state.activeContact);
+        const hasOtherUnread = state.contacts.some((c) => (
+          String(getContactId(c)) !== String(activeId) && getContactUnreadCount(c) > 0
+        ));
+        if (state.activeContact && el.messageList) {
+          const summary = focusNavigator
+            ? focusNavigator.getSummary(activeId, el.messageList)
+            : { current: 0, total: 0, pendingTotal: 0 };
+          if (summary.pendingTotal > 0 && summary.current >= summary.pendingTotal) {
+            commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
+            if (hasOtherUnread || hasUnread) {
+              const jumpedOther = await jumpToUnreadInActiveList("current", { excludeContactId: activeId });
+              if (jumpedOther) return;
+            }
+            confirmContactReadInBackground(state.activeContact);
+            renderContacts();
+            scheduleMessageListBottom({ force: true, watchImages: true });
+            toast("当前会话重点消息已全部看完");
+            return;
+          }
+          if (summary.pendingTotal > 0) {
+            const focusRes = await jumpFocusInActiveContact("next", {
+              scope: "pending",
+              wrap: false,
+              silentIfEmpty: hasUnread
+            });
+            if (focusRes.jumped) return;
+            if (focusRes.exhausted) {
+              commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
+            }
+          }
+        }
+        if (hasOtherUnread || hasUnread) {
+          commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
+          const jumpedOther = await jumpToUnreadInActiveList("current", { excludeContactId: activeId });
+          if (jumpedOther) return;
+        }
+        if (state.activeContact) {
+          confirmContactReadInBackground(state.activeContact);
+          renderContacts();
+          scheduleMessageListBottom({ force: true, watchImages: true });
+          return;
+        }
       }
       state.listTab = nextTab;
       state.contactListPage = 1;
@@ -941,13 +1215,22 @@ function hydrateComposerFields() {
 }
 
 function updateComposerStatus() {
-  const shortcut = state.sendMode === "ctrl-enter" ? "Ctrl+回车发送，回车换行" : "回车发送，Ctrl+回车换行";
-  const detail = state.draftImages.length ? `已附加 ${state.draftImages.length} 张图，${shortcut}` : shortcut;
+  const shortcut = state.sendMode === "ctrl-enter" ? "Ctrl+Enter 发送" : "Enter 发送";
+  const charCount = el.replyText ? String(getReplyTextContent() || "").trim().length : 0;
+  const parts = [];
+  if (charCount > 0) parts.push(`已输入 ${charCount} 字`);
+  if (state.draftImages.length) parts.push(`已附加 ${state.draftImages.length} 张图片`);
+  parts.push(shortcut);
+  if (charCount === 0 && !state.draftImages.length) {
+    parts.push("输入 / 唤起话术 · Ctrl+K 快捷指令 · Alt+A 截图");
+  } else {
+    parts.push("支持拖拽/粘贴图片与 Alt+A 截图");
+  }
   if (el.sendMode) el.sendMode.value = state.sendMode;
   const status = document.querySelector(".composer-status");
   if (status) status.textContent = state.sendingMessage && state.sendingStage
     ? state.sendingStage
-    : `文字和图片会按接口能力分开发送，${detail}`;
+    : parts.join(" · ");
 }
 
 function updateSendControls() {
@@ -1053,12 +1336,27 @@ function handleClientSettingsMenuClick(event) {
     showDatabaseModal();
   } else if (action === "skill-training") {
     window.open("/skill-training.html", "_blank", "noopener,noreferrer");
+  } else if (action === "toggle-campaign-global") {
+    const currentlyOn = window.YouChatCampaignUI
+      ? window.YouChatCampaignUI.isGlobalEnabled(state.campaignSkill)
+      : Boolean(state.campaignSkill?.settings?.globalEnabled);
+    saveCampaignSkillSettings({ globalEnabled: !currentlyOn });
+  } else if (action === "sound-settings") {
+    showSoundSettingsModal();
+  } else if (action === "session-devices") {
+    showSessionDevicesModal();
   } else if (action === "pause") {
     toggleClientPause();
+  } else if (action === "switch-account") {
+    showLogin({ forceGlobal: false });
   } else if (action === "logout") {
-    stopSignalRConnection().catch((error) => log("SignalR logout stop failed", { error: error.message }));
-    showLogin();
-    toast("已退出当前 Web 工作台。");
+    showLogin({ forceGlobal: false });
+    toast("已退出当前终端，其余在线设备不受影响。");
+  } else if (action === "logout-global") {
+    if (window.confirm("确定要全局下线所有已连接的桌面端和 Web 设备吗？")) {
+      showLogin({ forceGlobal: true });
+      toast("已发送全局下线指令。");
+    }
   } else if (action === "close") {
     closeWorkbenchWindow();
   }
@@ -1082,8 +1380,11 @@ function toggleClientPause() {
 }
 
 function closeWorkbenchWindow() {
-  toast("网页端无法像 Electron 一样强制关闭程序，已尝试关闭当前标签页。");
-  window.close();
+  if (window.YouChatDesktop?.closeWindow) {
+    window.YouChatDesktop.closeWindow();
+    return;
+  }
+  toast("浏览器标签页需由浏览器右上角关闭，或使用“仅退出本端”返回登录页。");
 }
 
 function updateClientChromeState() {
@@ -1666,6 +1967,7 @@ function readClientOptionInputValue(input) {
 function showDatabaseModal() {
   const now = new Date();
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  state.databaseModalTab = "repair";
   state.databaseDelete = {
     startTime: state.databaseDelete.startTime || toDateInputValue(start),
     endTime: state.databaseDelete.endTime || toDateInputValue(now),
@@ -1675,7 +1977,8 @@ function showDatabaseModal() {
   openToolModal({
     type: "database",
     title: "数据库管理",
-    confirmText: "确定",
+    confirmText: "执行删除",
+    hideConfirm: true,
     body: renderDatabaseModal(),
     onConfirm: deleteChatRecordsFromModal
   });
@@ -1684,33 +1987,35 @@ function showDatabaseModal() {
 }
 
 function renderDatabaseModal() {
+  const tab = state.databaseModalTab === "delete" ? "delete" : "repair";
   const confirmLength = String(state.databaseDelete.confirmText || "").length;
   return `
     <section class="database-delete-panel">
       <nav class="database-delete-tabs" aria-label="数据库管理功能">
-        <button type="button" class="is-active">数据库修复</button>
-        <button type="button">删除聊天记录</button>
+        <button type="button" data-db-tab="repair" class="${tab === "repair" ? "is-active" : ""}">数据库修复</button>
+        <button type="button" data-db-tab="delete" class="${tab === "delete" ? "is-active" : ""}">删除聊天记录</button>
       </nav>
-      ${renderDatabaseRepairPanel()}
-      <div class="database-delete-form">
-        <label class="modal-field database-date-range">
-          <span><i>*</i> 选择日期：</span>
-          <div class="date-range-control">
-            <input id="databaseDeleteStart" type="date" value="${escapeAttr(state.databaseDelete.startTime)}" />
-            <b aria-hidden="true">→</b>
-            <input id="databaseDeleteEnd" type="date" value="${escapeAttr(state.databaseDelete.endTime)}" />
-          </div>
-          <small>*选择要删除的聊天记录日期范围</small>
-        </label>
-        <label class="modal-field database-confirm-field">
-          <span><i>*</i> 确认删除：</span>
-          <div class="confirm-input-wrap">
-            <input id="databaseDeleteConfirm" maxlength="50" value="${escapeAttr(state.databaseDelete.confirmText)}" placeholder="请输入确认信息" />
-            <em>${confirmLength} / 50</em>
-          </div>
-          <small>*请输入：${escapeHtml(DATABASE_DELETE_CONFIRM_TEXT)}</small>
-        </label>
-      </div>
+      ${tab === "repair" ? renderDatabaseRepairPanel() : `
+        <div class="database-delete-form">
+          <label class="modal-field database-date-range">
+            <span><i>*</i> 选择日期：</span>
+            <div class="date-range-control">
+              <input id="databaseDeleteStart" type="date" value="${escapeAttr(state.databaseDelete.startTime)}" />
+              <b aria-hidden="true">→</b>
+              <input id="databaseDeleteEnd" type="date" value="${escapeAttr(state.databaseDelete.endTime)}" />
+            </div>
+            <small>*选择要删除的聊天记录日期范围</small>
+          </label>
+          <label class="modal-field database-confirm-field">
+            <span><i>*</i> 确认删除：</span>
+            <div class="confirm-input-wrap">
+              <input id="databaseDeleteConfirm" maxlength="50" value="${escapeAttr(state.databaseDelete.confirmText)}" placeholder="请输入确认信息" />
+              <em>${confirmLength} / 50</em>
+            </div>
+            <small>*请输入：${escapeHtml(DATABASE_DELETE_CONFIRM_TEXT)}</small>
+          </label>
+        </div>
+      `}
     </section>
   `;
 }
@@ -1934,7 +2239,10 @@ function renderGlobalSearchRow(row) {
       <td class="client-message-cell">${renderSearchContent(row.content)}</td>
       <td>${escapeHtml(row.time || "-")}</td>
       <td>
-        <button class="mini-action" type="button" data-copy="${escapeAttr(row.content)}">复制</button>
+        <div class="table-row-actions">
+          ${row.contactId ? `<button class="mini-action primary" type="button" data-client-modal-action="global-open-contact" data-contact-id="${escapeAttr(row.contactId)}" data-user-name="${escapeAttr(row.userName || "")}">打开会话</button>` : ""}
+          <button class="mini-action" type="button" data-copy="${escapeAttr(row.content)}">复制</button>
+        </div>
       </td>
     </tr>
   `;
@@ -2250,10 +2558,11 @@ async function loadClientNoticeBadge() {
   try {
     const payload = await api("/Notice/GetList", {
       index: 1,
-      size: 1
+      size: 50
     });
-    const total = getTotalDeep(payload);
-    state.clientNotice.unread = total;
+    const records = getRecordsDeep(payload).map(normalizeNoticeRecord);
+    const unreadCount = records.filter((item) => !item.consumed).length;
+    state.clientNotice.unread = unreadCount;
     renderClientNoticeBadge();
   } catch (error) {
     log("notice badge failed", { error: error.message });
@@ -2262,7 +2571,15 @@ async function loadClientNoticeBadge() {
 
 function renderClientNoticeModal() {
   const notice = state.clientNotice;
-  const totalText = notice.loading ? "加载中" : notice.total ? `共 ${notice.total} 条` : "暂无通知";
+  const filteredRecords = notice.unreadOnly
+    ? (notice.records || []).filter((item) => !item.consumed)
+    : (notice.records || []);
+  const unconsumedCount = (notice.records || []).filter((item) => !item.consumed).length;
+  const totalText = notice.loading
+    ? "加载中"
+    : notice.unreadOnly
+      ? `本页未读 ${filteredRecords.length} 条`
+      : notice.total ? `共 ${notice.total} 条` : "暂无通知";
   const eventOptions = normalizeNoticeEvents(notice.events);
   return `
     <div class="client-notice-layout">
@@ -2293,11 +2610,18 @@ function renderClientNoticeModal() {
       </div>
       <div class="client-table-headline">
         <strong>通知列表</strong>
-        <span>${escapeHtml(totalText)}</span>
+        <div class="client-notice-headline-tools">
+          <label class="check-inline">
+            <input id="clientNoticeUnreadOnly" type="checkbox" ${notice.unreadOnly ? "checked" : ""} />
+            <span>仅看未读</span>
+          </label>
+          <button class="mini-action" type="button" data-client-modal-action="notice-consume-all" ${unconsumedCount === 0 || notice.loading ? "disabled" : ""}>本页全部已读</button>
+          <span>${escapeHtml(totalText)}</span>
+        </div>
       </div>
       ${notice.error ? `<div class="client-modal-error compact"><strong>通知读取失败</strong><p>${escapeHtml(notice.error)}</p></div>` : ""}
       <div class="notice-list">
-        ${notice.records.length ? notice.records.map(renderNoticeRow).join("") : `<p class="empty-state">${notice.loading ? "正在读取真实通知..." : "暂无通知数据。"}</p>`}
+        ${filteredRecords.length ? filteredRecords.map(renderNoticeRow).join("") : `<p class="empty-state">${notice.loading ? "正在读取真实通知..." : notice.unreadOnly ? "本页通知已全部阅读。" : "暂无通知数据。"}</p>`}
       </div>
       <div class="pager-row">
         <button class="mini-action" type="button" data-client-modal-action="notice-prev" ${notice.page <= 1 || notice.loading ? "disabled" : ""}>上一页</button>
@@ -2369,6 +2693,31 @@ async function consumeClientNotice(id) {
   }
 }
 
+async function consumeAllClientNotices() {
+  const targets = (state.clientNotice.records || []).filter((item) => item.id && !item.consumed);
+  if (!targets.length) return;
+  let succeeded = 0;
+  const doneIds = new Set();
+  for (const item of targets) {
+    try {
+      await api("/Notice/ConsumeNotice", { noticeId: item.id });
+      doneIds.add(String(item.id));
+      succeeded += 1;
+    } catch (error) {
+      log("consumeAllClientNotices failed", { id: item.id, error: error.message });
+    }
+  }
+  if (doneIds.size) {
+    state.clientNotice.records = state.clientNotice.records.map((item) => (
+      doneIds.has(String(item.id)) ? { ...item, consumed: true } : item
+    ));
+    state.clientNotice.unread = Math.max(0, Number(state.clientNotice.unread || 0) - doneIds.size);
+    renderClientNoticeBadge();
+    renderActiveModalBody();
+    toast(`已将本页 ${succeeded} 条通知标为已读。`);
+  }
+}
+
 function renderClientNoticeBadge() {
   if (!el.clientNoticeBadge) return;
   const count = Number(state.clientNotice.unread || 0);
@@ -2398,7 +2747,7 @@ function saveAiSettings(event) {
 function resetAiSettings() {
   state.aiEnabled = true;
   state.skillAutoReply = false;
-  state.skillAutoLearn = true;
+  state.skillAutoLearn = false;
   state.aiProvidersConfig = loadAiProviderSettings(true);
   applyAiProviderState(state.aiProvider);
   persistAiSettings();
@@ -2685,15 +3034,15 @@ async function fetchAiModelsForActiveProvider() {
     });
     const payload = parsePayload(await response.text());
     const models = Array.isArray(payload?.models) ? payload.models : [];
-    if (!response.ok) throw new Error(getMessage(payload) || `HTTP ${response.status}`);
-    if (!models.length) throw new Error(payload?.warning || "链幏鍙栧埌妯″瀷鍒楄〃");
+    if (!response.ok) throw new Error(formatAiErrorMessage(payload, response.status));
+    if (!models.length) throw new Error(payload?.warning || "未获取到模型列表");
     state.aiModelOptions = normalizeAiModelOptions(models, state.aiModel);
     if (!state.aiModelOptions.includes(state.aiModel)) state.aiModel = state.aiModelOptions[0] || state.aiModel;
     persistActiveAiProviderDraft();
     syncAiModelSelect();
-    toast(payload?.source === "upstream" ? "妯″瀷鍒楄〃宸叉洿鏂?" : "宸蹭娇鐢ㄥ凡楠岃瘉妯″瀷鍒楄〃");
+    toast(payload?.source === "upstream" ? "模型列表已更新。" : "已使用服务端预设模型列表。");
   } catch (error) {
-    toast(`鑾峰彇妯″瀷澶辫触锛?{error.message}`, true);
+    toast(`获取模型失败：${error.message}`, true);
   } finally {
     state.aiFetchingModels = false;
     updateAiButtonState();
@@ -2721,16 +3070,23 @@ function clampAiTemperature(value) {
   return Math.min(2, Math.max(0, number));
 }
 
+function setButtonLabel(button, text) {
+  if (!button) return;
+  const label = button.querySelector(".btn-label");
+  if (label) label.textContent = text;
+  else button.textContent = text;
+}
+
 function updateAiButtonState() {
   if (el.aiSuggest) {
     el.aiSuggest.disabled = state.aiGenerating || !state.aiEnabled;
-    el.aiSuggest.textContent = state.aiGenerating ? "AI 生成中" : "AI 推荐";
+    setButtonLabel(el.aiSuggest, state.aiGenerating ? "AI 生成中" : "AI 推荐");
     el.aiSuggest.title = state.aiEnabled ? "" : "AI 推荐已在设置中关闭";
   }
   [el.optimizeDraft, el.optimizeDraftInline].filter(Boolean).forEach((button) => {
     button.disabled = state.aiGenerating || !state.aiEnabled || !hasUsableAiKey();
-    button.textContent = state.aiGenerating ? "优化中" : "优化文案";
-    button.title = state.aiEnabled ? "把当前输入优化成更贴心、耐心、容易理解的回复" : "AI 已在设置中关闭";
+    setButtonLabel(button, state.aiGenerating ? "润色中..." : "润色文案");
+    button.title = state.aiEnabled ? "把当前输入润色成更温和清晰的话术 (Ctrl+Shift+P)" : "AI 已在设置中关闭";
   });
   if (el.fetchAiModels) {
     el.fetchAiModels.disabled = state.aiFetchingModels;
@@ -2964,12 +3320,16 @@ async function ensureServerSignalROnline(options = {}) {
   state.serverSignalRKey = key;
   state.serverSignalRStatus = "connecting";
   state.serverSignalRConnecting = (async () => {
+    const clientId = window.YouChatDesktopBridge?.getClientId?.() || `web-${Date.now()}`;
+    const deviceLabel = window.YouChatDesktopBridge?.getDeviceLabel?.() || "Web 工作台";
     const response = await fetchWithTimeout("/local/signalr/online", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         apiBase: state.apiBase,
-        accountId
+        accountId,
+        clientId,
+        deviceLabel
       })
     }, SIGNALR_START_TIMEOUT_MS + 3000, "local SignalR online");
     const payload = parsePayload(await response.text());
@@ -2979,6 +3339,10 @@ async function ensureServerSignalROnline(options = {}) {
     state.serverSignalRStatus = "connected";
     state.serverSignalRLastRegisteredAt = Date.now();
     state.serverSignalRResolvedApiBase = payload?.resolvedApiBase || "";
+    if (Array.isArray(payload?.devices)) {
+      state.sessionDevices = payload.devices;
+      updateConnectionState(false);
+    }
     clearReconnectState("server-signalr");
     log("server SignalR online registered", {
       accountId,
@@ -3012,7 +3376,7 @@ async function keepServerSignalROnline(options = {}) {
   }
 }
 
-async function stopServerSignalROnline() {
+async function stopServerSignalROnline(options = {}) {
   const accountId = getSignalRAccountId();
   const shouldNotifyServer = Boolean(accountId && state.serverSignalRKey);
   state.serverSignalRConnecting = null;
@@ -3023,12 +3387,15 @@ async function stopServerSignalROnline() {
   if (!shouldNotifyServer) return null;
 
   try {
+    const clientId = window.YouChatDesktopBridge?.getClientId?.() || "";
     const response = await fetchWithTimeout("/local/signalr/offline", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         apiBase: state.apiBase,
-        accountId
+        accountId,
+        clientId,
+        forceGlobal: Boolean(options.forceGlobal)
       })
     }, SIGNALR_START_TIMEOUT_MS + 3000, "local SignalR offline");
     const payload = parsePayload(await response.text());
@@ -3047,9 +3414,9 @@ async function stopServerSignalROnline() {
   }
 }
 
-async function stopSignalRConnection() {
+async function stopSignalRConnection(options = {}) {
   state.signalRConnecting = null;
-  await stopServerSignalROnline();
+  await stopServerSignalROnline(options);
   const connection = state.signalRConnection;
   state.signalRConnection = null;
   state.signalRUrl = "";
@@ -3114,23 +3481,58 @@ function persistLoginConfig() {
 async function connect(event) {
   event.preventDefault();
   persistLoginConfig();
-  setConnectLoading(true);
+  setConnectLoading(true, "检测服务节点…");
 
   try {
-    const options = await api("/System/GetOptions", {});
+    const options = await api("/System/GetOptions", {}, { timeoutMs: LOGIN_CONNECT_OPTIONS_TIMEOUT_MS });
     state.apiStatus = "已连接";
     log("system options", summarize(options));
 
-    await loginIfPossible();
+    setConnectLoading(true, "读取在线客服…");
     state.accountIdResolved = false;
-    await ensureContactListAccountId();
-    await keepServerSignalROnline({ force: true });
-    ensureSignalRConnection().catch((error) => log("SignalR connect failed", { error: error.message, url: buildSignalRUrl() }));
+    const existingAccountId = await ensureContactListAccountId({ timeoutMs: 8000 });
+
+    const hasPassword = Boolean(el.password.value.trim());
+    let loginOutcome = { skipped: true, ok: true };
+    if (hasPassword && existingAccountId) {
+      setConnectLoading(true, "校验登录态…");
+      loginOutcome = await loginIfPossible({ timeoutMs: LOGIN_SOFT_AUTH_TIMEOUT_MS, softFail: true });
+    } else if (hasPassword && !existingAccountId) {
+      setConnectLoading(true, "验证账号登录…");
+      loginOutcome = await loginIfPossible({ timeoutMs: LOGIN_STRICT_AUTH_TIMEOUT_MS, softFail: false });
+      state.accountIdResolved = false;
+      await ensureContactListAccountId({ timeoutMs: 8000 });
+    }
+
+    setConnectLoading(true, "建立实时通道…");
+    await withTimeout(keepServerSignalROnline({ force: true }), LOGIN_SIGNALR_WAIT_TIMEOUT_MS, "SignalR online")
+      .catch((error) => log("initial SignalR wait skipped", { error: error.message }));
+    connectRealtimeEventStream();
+    hydrateFocusWatermarksFromLocalStorage();
+    saveRecentAccountPreset();
+    setConnectLoading(false);
     showWorkbench();
-    await Promise.all([loadContacts(), loadFaq(), loadFriendRequestBadgeTotals(), loadClientNoticeBadge(), loadCampaignSkill({ silent: true })]);
-    await Promise.all([loadMessages(1, "replace", { forceBottom: true }), loadContactInfo(), loadToolDataForActiveTab()]);
+
+    await Promise.allSettled([
+      loadContacts(),
+      loadFaq(),
+      loadFriendRequestBadgeTotals(),
+      loadClientNoticeBadge(),
+      loadCampaignSkill({ silent: true }),
+      loadTaobaoBindGuardStatus({ silent: true }),
+      syncFocusWatermarksFromServer()
+    ]);
+    await Promise.allSettled([
+      loadMessages(1, "replace", { forceBottom: true }),
+      loadContactInfo(),
+      loadToolDataForActiveTab()
+    ]);
     startAutoRefresh();
-    toast("已连接真实接口，当前页面不再使用假数据。");
+    if (loginOutcome?.fallbackReason) {
+      toast(`已进入工作台（${loginOutcome.fallbackReason}）`);
+    } else {
+      toast("已连接工作台，支持多端同时在线接收消息。");
+    }
   } catch (error) {
     state.apiStatus = "连接失败";
     updateConnectionState(true);
@@ -3141,28 +3543,48 @@ async function connect(event) {
   }
 }
 
-function setConnectLoading(loading) {
+function setConnectLoading(loading, label = "") {
   el.connectButton.disabled = loading;
-  el.connectButton.textContent = loading ? "连接中" : "连接";
+  el.connectButton.textContent = loading ? (label || "连接中…") : "立即连接";
 }
 
-async function loginIfPossible() {
+async function loginIfPossible(options = {}) {
   const userName = el.username.value.trim();
   const userPsw = el.password.value.trim();
-  if (!userName || !userPsw) return;
+  if (!userName || !userPsw) return { skipped: true, ok: true };
 
-  const payload = await api("/System/LogIn", { userName, userPsw });
-  const data = getData(payload);
-  const token = data?.token || data?.accessToken || data?.access_token || data?.Authorization || payload?.token;
-  if (token) {
-    state.token = token;
-    persistLoginConfig();
-  }
+  try {
+    const payload = await api("/System/LogIn", { userName, userPsw }, {
+      timeoutMs: options.timeoutMs || LOGIN_STRICT_AUTH_TIMEOUT_MS
+    });
+    const data = getData(payload);
+    const token = data?.token || data?.accessToken || data?.access_token || data?.Authorization || payload?.token;
+    if (token) {
+      state.token = token;
+      persistLoginConfig();
+    }
 
-  updateAccountIdentity(payload);
+    updateAccountIdentity(payload);
 
-  if (payload?.message) {
-    log("login message", { message: payload.message, data });
+    if (payload?.message) {
+      log("login message", { message: payload.message, data });
+    }
+
+    if (payload?.data === false) {
+      const reason = payload?.message || "云端密码校验未通过，已沿用服务端在线状态";
+      if (options.softFail) {
+        return { ok: false, fallbackReason: reason };
+      }
+      throw new Error(payload?.message || "账号或密码验证失败");
+    }
+
+    return { ok: true };
+  } catch (error) {
+    if (options.softFail) {
+      log("login skipped; reusing online server session", { error: error.message });
+      return { ok: false, timedOut: true, fallbackReason: "云端密码校验超时，已直接沿用服务端在线状态" };
+    }
+    throw error;
   }
 }
 
@@ -3192,12 +3614,15 @@ function showWorkbench() {
   updateMobilePanelState();
 }
 
-function showLogin() {
+function showLogin(options = {}) {
   stopAutoRefresh();
+  eventStream?.disconnect();
+  state.sseConnected = false;
   clearReconnectState("login");
-  stopSignalRConnection().catch((error) => log("SignalR stop on login view failed", { error: error.message }));
+  stopSignalRConnection(options).catch((error) => log("SignalR stop on login view failed", { error: error.message }));
   el.workbenchView.classList.add("is-hidden");
   el.loginView.classList.remove("is-hidden");
+  renderAccountPresetsMenu();
   setMobilePanel("list");
 }
 
@@ -3300,8 +3725,17 @@ function handleReconnectManualLogin() {
 }
 
 function updateConnectionState(failed) {
-  el.connectionState.textContent = state.clientPaused && state.apiStatus === "已连接" ? "已挂起" : state.apiStatus;
+  if (!el.connectionState) return;
+  const deviceCount = Array.isArray(state.sessionDevices) ? state.sessionDevices.length : 0;
+  let label = state.apiStatus;
+  if (state.clientPaused && state.apiStatus === "已连接") {
+    label = "已挂起";
+  } else if (!failed && state.apiStatus === "已连接") {
+    label = deviceCount > 1 ? `在线 · ${deviceCount}端` : "已连接";
+  }
+  el.connectionState.textContent = label;
   el.connectionState.classList.toggle("offline", Boolean(failed));
+  el.connectionState.classList.toggle("is-online", !failed && state.apiStatus === "已连接" && !state.clientPaused);
   el.connectionState.classList.toggle("paused", Boolean(state.clientPaused && !failed));
   updateClientChromeState();
 }
@@ -3353,7 +3787,11 @@ function toggleToolDrawer(open) {
 }
 
 function setMobilePanel(panel) {
-  state.mobilePanel = ["list", "chat", "tool"].includes(panel) ? panel : "list";
+  const nextPanel = ["list", "chat", "tool"].includes(panel) ? panel : "list";
+  if (state.mobilePanel === "chat" && nextPanel === "list") {
+    commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
+  }
+  state.mobilePanel = nextPanel;
   updateMobilePanelState();
 }
 
@@ -3361,6 +3799,7 @@ function updateMobilePanelState() {
   if (!el.workbenchView) return;
   const panel = ["list", "chat", "tool"].includes(state.mobilePanel) ? state.mobilePanel : "list";
   el.workbenchView.dataset.mobilePanel = panel;
+  syncMobileChrome();
 }
 
 function renderFriendRequestBadge() {
@@ -3371,21 +3810,24 @@ function renderFriendRequestBadge() {
 }
 
 function renderConversationTabs() {
+  let totalUnread = 0;
   document.querySelectorAll("[data-list-tab]").forEach((button) => {
     const tab = button.dataset.listTab;
     const labels = { current: "当前", guestbook: "留言", history: "历史" };
     const count = getConversationTabCount(tab);
     const unread = getListUnreadCount(tab);
+    if (tab !== "history") totalUnread += unread;
     button.classList.toggle("is-active", tab === state.listTab);
     button.classList.toggle("has-unread", unread > 0);
     button.setAttribute("aria-label", `${labels[tab] || tab}${count ? ` ${count}` : ""}${unread ? `，${unread} 条未读` : ""}`);
     button.title = "";
     button.innerHTML = `
       <span>${labels[tab] || tab}</span>
-      <em>(${formatTabCount(count)})</em>
-      ${unread ? `<i>${unread > 99 ? "99+" : unread}</i>` : ""}
+      ${unread ? `<i>${unread > 99 ? "99+" : unread}</i>` : (count ? `<em>${formatTabCount(count)}</em>` : "")}
     `;
   });
+  window.YouChatDesktopBridge?.syncUnreadCount?.(totalUnread);
+  syncMobileChrome();
 }
 
 function getConversationTabCount(tab) {
@@ -3564,9 +4006,66 @@ function nextNonWhitespace(text, index) {
   return "";
 }
 
-function getMessage(payload) {
+function getMessage(payload, seen = null) {
   if (!payload) return "";
-  return payload.message || payload.msg || payload.error || "";
+  if (typeof payload === "string") return payload.trim();
+  if (typeof payload !== "object") return "";
+  const visited = seen || new Set();
+  if (visited.has(payload)) return "";
+  visited.add(payload);
+
+  for (const key of ["message", "msg", "error_msg", "detail"]) {
+    const val = payload[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (val && typeof val === "object") {
+      const nested = getMessage(val, visited);
+      if (nested) return nested;
+    }
+  }
+  if (payload.error) {
+    if (typeof payload.error === "string" && payload.error.trim()) return payload.error.trim();
+    if (typeof payload.error === "object") {
+      const nested = getMessage(payload.error, visited);
+      if (nested) return nested;
+      try {
+        const serialized = JSON.stringify(payload.error);
+        if (serialized && serialized !== "{}" && serialized !== "[]") return serialized.slice(0, 180);
+      } catch {
+        // Ignore serialization failure.
+      }
+    }
+  }
+  if (payload.data && typeof payload.data === "object") {
+    for (const key of ["msg", "message", "error_msg", "detail", "error"]) {
+      const nested = getMessage(payload.data[key], visited);
+      if (nested) return nested;
+    }
+  }
+  return "";
+}
+
+function formatAiErrorMessage(parsed, status = 0) {
+  const raw = getMessage(parsed);
+  const lower = String(raw || "").toLowerCase();
+  if (raw && (raw.includes("订阅") || raw.includes("到期"))) {
+    return raw;
+  }
+  if (status === 429 || lower.includes("rate_limit") || lower.includes("rate-limited") || lower.includes("too many requests")) {
+    return raw
+      ? `当前 AI 模型通道限流，请稍后重试或切换其他模型（${raw}）`
+      : "当前 AI 模型通道限流，请稍后重试或在右上角「AI 副驾」设置切换其他模型";
+  }
+  if (status === 404 || lower.includes("model_not_found") || (status === 400 && lower.includes("not supported"))) {
+    return raw
+      ? `当前模型暂不可用，请在右上角「AI 副驾」设置切换模型（${raw}）`
+      : "当前模型暂不可用，请在右上角「AI 副驾」设置切换其他模型";
+  }
+  if (status === 401 || status === 403) {
+    return raw
+      ? `AI 密钥鉴权失败，请检查「AI 副驾」配置（${raw}）`
+      : "AI 密钥鉴权失败，请检查「AI 副驾」配置";
+  }
+  return raw || `HTTP ${status || "未知错误"}`;
 }
 
 function getData(payload) {
@@ -3658,12 +4157,15 @@ function buildContactListParams(tab = state.listTab, options = {}) {
   return params;
 }
 
-async function ensureContactListAccountId() {
+async function ensureContactListAccountId(options = {}) {
   const resolvedAccountId = uniqueContactListAccountIds([state.accountId], state.account, { strictShortId: true })[0] || "";
   if (state.accountIdResolved && resolvedAccountId) return resolvedAccountId;
   const storedCandidate = getContactListAccountId();
   try {
-    const payload = await api("/Senstive/GetAccountList", {}, { method: "GET" });
+    const payload = await api("/Senstive/GetAccountList", {}, {
+      method: "GET",
+      timeoutMs: options.timeoutMs || 10000
+    });
     const accounts = getRecords(payload);
     const matched = accounts.find((account) => (
       String(account.userName || account.accountName || account.nickName || "") === String(state.account)
@@ -4254,31 +4756,39 @@ function renderFriendRequestsDialog() {
   overlay.innerHTML = `
     <section class="friend-dialog" role="dialog" aria-modal="true" aria-label="好友请求">
       <header>
-        <strong>好友请求</strong>
-        <button type="button" class="settings-close" data-friend-action="close" aria-label="关闭"><i class="native-icon bfi-close" aria-hidden="true"></i></button>
+        <div class="friend-dialog-title">
+          <strong>好友请求</strong>
+          <span class="friend-total-chip">${state.friendRequestLoading ? "加载中..." : `共 ${Number(state.friendRequestTotal || state.friendRequests.length || 0)} 条`}</span>
+        </div>
+        <div class="friend-head-actions">
+          <button type="button" class="mini-action" data-friend-action="refresh" ${state.friendRequestLoading ? "disabled" : ""}>刷新</button>
+          <button type="button" class="settings-close" data-friend-action="close" aria-label="关闭">${uiIcon("close")}</button>
+        </div>
       </header>
       <div class="friend-filters">
-        <div class="friend-device-tabs">
+        <div class="friend-device-tabs" role="group" aria-label="账号类型">
           <button type="button" data-friend-device="1" class="${state.friendRequestDeviceType === 1 ? "is-active" : ""}">个微</button>
           <button type="button" data-friend-device="2" class="${state.friendRequestDeviceType === 2 ? "is-active" : ""}">企微</button>
         </div>
-        <select data-friend-status>
+        <select data-friend-status aria-label="好友申请状态">
           ${FRIEND_STATUS_OPTIONS.map((item) => `<option value="${escapeAttr(item.value)}" ${String(item.value) === String(state.friendRequestStatus) ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
         </select>
-        <div class="friend-source-tags">
-          ${FRIEND_SOURCE_OPTIONS.map((item) => `<button type="button" data-friend-source="${escapeAttr(item.value)}" class="${String(item.value) === String(state.friendRequestSource) ? "is-active" : ""}">${escapeHtml(item.label)}${renderFriendSourceCount(item.value)}</button>`).join("")}
+        <div class="friend-source-tags" role="group" aria-label="来源筛选">
+          ${FRIEND_SOURCE_OPTIONS.map((item) => `<button type="button" data-friend-source="${escapeAttr(item.value)}" class="${String(item.value) === String(state.friendRequestSource) ? "is-active" : ""}"><span>${escapeHtml(item.label)}</span>${renderFriendSourceCount(item.value)}</button>`).join("")}
         </div>
-        <input data-friend-keyword value="${escapeAttr(state.friendRequestKeyword)}" placeholder="请输入昵称" />
-        <input data-friend-robot value="${escapeAttr(state.friendRequestRobot)}" placeholder="搜索机器人" />
-        <button type="button" class="send-button friend-search-button" data-friend-action="search">查询</button>
+        <div class="friend-search-controls">
+          <input data-friend-keyword value="${escapeAttr(state.friendRequestKeyword)}" placeholder="搜索微信昵称" />
+          <input data-friend-robot value="${escapeAttr(state.friendRequestRobot)}" placeholder="搜索所属机器人" />
+          <button type="button" class="send-button friend-search-button" data-friend-action="search">查询</button>
+        </div>
       </div>
       <div class="friend-table-wrap">
         <table class="friend-table">
           <thead>
             <tr>
-              <th>头像</th>
-              <th>微信昵称</th>
+              <th>用户</th>
               <th>来源</th>
+              <th>状态</th>
               <th>请求时间</th>
               <th>机器人信息</th>
               <th>操作</th>
@@ -4303,7 +4813,14 @@ function renderFriendSourceCount(source) {
   const key = source || "all";
   const count = Number(state.friendSourceCounts[key] || 0);
   if (!count) return "";
-  return `<i>${count > 99 ? "99+" : count}</i>`;
+  return `<em class="chip-count">${count > 99 ? "99+" : count}</em>`;
+}
+
+function getFriendStatusMeta(status) {
+  const num = Number(status);
+  if (num === 1) return { label: "已通过", className: "ok" };
+  if (num === 2) return { label: "已忽略", className: "muted" };
+  return { label: "待处理", className: "warn" };
 }
 
 function renderFriendRequestRow(item) {
@@ -4311,16 +4828,33 @@ function renderFriendRequestRow(item) {
     ? `<img class="friend-avatar" src="${escapeAttr(getDisplayMediaUrl(item.avatar))}" alt="">`
     : `<span class="friend-avatar">${escapeHtml(getInitial(item.nickName))}</span>`;
   const canOperate = Number(item.status || 0) === 0 || state.friendRequestStatus === "";
+  const statusMeta = getFriendStatusMeta(item.status);
   return `
     <tr>
-      <td>${avatar}</td>
-      <td><strong>${escapeHtml(item.nickName)}</strong>${item.wxid ? `<span>${copyButton(item.wxid)}</span>` : ""}${item.reqMsg ? `<small>${escapeHtml(item.reqMsg)}</small>` : ""}</td>
-      <td>${escapeHtml(item.source)}</td>
-      <td>${escapeHtml(item.requestTime || "-")}</td>
-      <td>${escapeHtml(item.robotName)}${item.robotId ? `<span>${copyButton(item.robotId)}</span>` : ""}</td>
       <td>
-        <button class="mini-action" type="button" data-friend-action="accept" data-friend-id="${escapeAttr(item.id)}" data-device-type="${escapeAttr(item.deviceTypeValue)}" ${canOperate ? "" : "disabled"}>通过</button>
-        <button class="mini-action" type="button" data-friend-action="ignore" data-friend-id="${escapeAttr(item.id)}" data-device-type="${escapeAttr(item.deviceTypeValue)}" ${canOperate ? "" : "disabled"}>忽略</button>
+        <div class="friend-user-cell">
+          ${avatar}
+          <div class="friend-user-meta">
+            <strong>${escapeHtml(item.nickName)}</strong>
+            ${item.wxid ? `<span class="friend-wxid">${copyButton(item.wxid)}</span>` : ""}
+            ${item.reqMsg ? `<small class="friend-req-msg">${escapeHtml(item.reqMsg)}</small>` : ""}
+          </div>
+        </div>
+      </td>
+      <td><span class="friend-source-pill">${escapeHtml(item.source)}</span></td>
+      <td><span class="friend-status-pill ${statusMeta.className}">${escapeHtml(statusMeta.label)}</span></td>
+      <td><span class="friend-time">${escapeHtml(item.requestTime || "-")}</span></td>
+      <td>
+        <div class="friend-robot-cell">
+          <span>${escapeHtml(item.robotName || "-")}</span>
+          ${item.robotId ? `<small>${copyButton(item.robotId)}</small>` : ""}
+        </div>
+      </td>
+      <td>
+        <div class="table-row-actions">
+          <button class="mini-action primary" type="button" data-friend-action="accept" data-friend-id="${escapeAttr(item.id)}" data-device-type="${escapeAttr(item.deviceTypeValue)}" ${canOperate ? "" : "disabled"}>通过</button>
+          <button class="mini-action ghost" type="button" data-friend-action="ignore" data-friend-id="${escapeAttr(item.id)}" data-device-type="${escapeAttr(item.deviceTypeValue)}" ${canOperate ? "" : "disabled"}>忽略</button>
+        </div>
       </td>
     </tr>
   `;
@@ -4371,6 +4905,8 @@ function handleFriendDialogClick(event) {
   const action = actionTarget.dataset.friendAction;
   if (action === "close") {
     closeFriendRequestsDialog();
+  } else if (action === "refresh") {
+    loadFriendRequests(state.friendRequestPage).then(renderFriendRequestsDialog);
   } else if (action === "search") {
     updateFriendRequestFilters();
     loadFriendRequests(1).then(renderFriendRequestsDialog);
@@ -4452,8 +4988,12 @@ function getListUnreadCount(tab = state.listTab) {
   return stored;
 }
 
-function getFirstUnreadContact(contacts = state.contacts) {
-  return contacts.find((contact) => getContactUnreadCount(contact) > 0) || null;
+function getFirstUnreadContact(contacts = state.contacts, options = {}) {
+  const excludeId = String(options?.excludeContactId || "").trim();
+  return contacts.find((contact) => {
+    if (excludeId && String(getContactId(contact)) === excludeId) return false;
+    return getContactUnreadCount(contact) > 0;
+  }) || null;
 }
 
 function loadClearedContactState() {
@@ -4717,17 +5257,33 @@ function getContactTypeLabel(contact) {
   return "个微";
 }
 
-function getContactTypeClass(contact) {
+function getContactChannelMeta(contact) {
   const label = getContactTypeLabel(contact);
-  if (label === "公众号") return "is-public";
-  if (label === "企微") return "is-work";
-  return "is-personal";
+  const ux = window.YouChatWorkbenchUx;
+  if (ux?.getChannelMeta) return ux.getChannelMeta(label);
+  if (label === "公众号") return { key: "public", label: "公众号", shortLabel: "公", className: "is-public", tone: "violet" };
+  if (label === "企微") return { key: "work", label: "企微", shortLabel: "企", className: "is-work", tone: "azure" };
+  return { key: "personal", label: "个微", shortLabel: "个", className: "is-personal", tone: "emerald" };
+}
+
+function getContactTypeClass(contact) {
+  return getContactChannelMeta(contact).className;
 }
 
 function renderContactTypeBadge(contact, className = "") {
-  const label = getContactTypeLabel(contact);
+  const meta = getContactChannelMeta(contact);
   const extraClass = className ? ` ${escapeAttr(className)}` : "";
-  return `<span class="contact-type-badge ${escapeAttr(getContactTypeClass(contact))}${extraClass}">${escapeHtml(label)}</span>`;
+  return `<span class="contact-type-badge ${escapeAttr(meta.className)}${extraClass}"><i class="channel-dot" aria-hidden="true"></i>${escapeHtml(meta.label)}</span>`;
+}
+
+function renderAvatarWithChannel(contact, options = {}) {
+  const meta = getContactChannelMeta(contact);
+  return `
+    <span class="contact-avatar-wrap ${escapeAttr(meta.className)}">
+      ${renderContactAvatar(contact, options)}
+      <i class="avatar-channel-dot ${escapeAttr(meta.className)}" title="${escapeAttr(meta.label)}" aria-hidden="true">${escapeHtml(meta.shortLabel)}</i>
+    </span>
+  `;
 }
 
 function getContactListDetail(contact) {
@@ -4783,46 +5339,260 @@ function getActiveRobotMetaText(contact) {
   return `所属机器人：${robotName}${typeText}  备注：${robotRemark}`;
 }
 
-function renderContacts() {
-  const count = state.totalContacts || state.contacts.length;
-  el.conversationCount.textContent = `${count} 个客户`;
-  el.contactList.tabIndex = 0;
+function renderTopbarUrgencySummary() {
+  let criticalCount = 0;
+  let highCount = 0;
+  state.contacts.forEach((contact) => {
+    const urgency = getContactUrgencyProfile(contact);
+    if (urgency.level === "critical") criticalCount += 1;
+    else if (urgency.level === "high") highCount += 1;
+  });
 
-  if (!state.contacts.length) {
-    el.contactList.innerHTML = '<div class="empty-state" style="padding:16px">暂无真实会话数据。请确认服务器地址、端口和数据库连接。</div>';
+  const urgentChip = el.contactFilterBar?.querySelector('[data-contact-filter="urgent"]');
+  if (urgentChip) {
+    const totalUrgent = criticalCount + highCount;
+    urgentChip.textContent = totalUrgent > 0 ? `紧急 ${totalUrgent}` : "紧急";
+    urgentChip.classList.toggle("has-count", totalUrgent > 0);
+  }
+
+  if (!el.topbarUrgencySummary) return;
+  if (!criticalCount && !highCount) {
+    el.topbarUrgencySummary.classList.add("is-hidden");
+    el.topbarUrgencySummary.innerHTML = "";
     return;
   }
 
-  el.contactList.innerHTML = state.contacts.map((contact) => {
+  const pills = [];
+  if (criticalCount > 0) {
+    pills.push(`<button type="button" class="topbar-urgency-chip is-critical ${state.contactFilter === "urgent" ? "is-active" : ""}" data-urgency-jump="urgent" title="点击筛选紧急客户"><i aria-hidden="true"></i><span>紧急 ${criticalCount}</span></button>`);
+  }
+  if (highCount > 0) {
+    pills.push(`<button type="button" class="topbar-urgency-chip is-high ${state.contactFilter === "urgent" ? "is-active" : ""}" data-urgency-jump="urgent" title="点击筛选加急客户"><i aria-hidden="true"></i><span>加急 ${highCount}</span></button>`);
+  }
+  el.topbarUrgencySummary.innerHTML = pills.join("");
+  el.topbarUrgencySummary.classList.remove("is-hidden");
+}
+
+function handleContactChannelClick(event) {
+  const chip = event.target.closest("[data-channel-filter]");
+  if (!chip) return;
+  const channel = chip.dataset.channelFilter || "all";
+  state.contactChannelFilter = channel;
+  el.contactChannelBar?.querySelectorAll("[data-channel-filter]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.channelFilter === channel);
+  });
+  renderContacts();
+}
+
+function handleTopbarUrgencyClick(event) {
+  const btn = event.target.closest("[data-urgency-jump]");
+  if (!btn) return;
+  const nextFilter = state.contactFilter === "urgent" ? "all" : "urgent";
+  state.contactFilter = nextFilter;
+  el.contactFilterBar?.querySelectorAll("[data-contact-filter]").forEach((chip) => {
+    chip.classList.toggle("is-active", chip.dataset.contactFilter === nextFilter);
+  });
+  renderContacts();
+}
+
+function toggleContactSortMode() {
+  state.contactSortMode = state.contactSortMode === "urgent" ? "default" : "urgent";
+  const isUrgentSort = state.contactSortMode === "urgent";
+  if (el.contactSortBtn) {
+    el.contactSortBtn.classList.toggle("is-active", isUrgentSort);
+    el.contactSortBtn.setAttribute("aria-pressed", String(isUrgentSort));
+    el.contactSortBtn.title = isUrgentSort
+      ? "当前按紧急度优先排序（点击恢复默认最新）"
+      : "切换紧急优先排序（默认按最新）";
+  }
+  renderContacts();
+  toast(isUrgentSort ? "已切换为紧急度优先排序" : "已恢复默认最新排序");
+}
+
+function clearContactSearchInput() {
+  if (!el.search) return;
+  el.search.value = "";
+  el.clearContactSearch?.classList.add("is-hidden");
+  handleContactSearchInput();
+}
+
+function updateChannelFilterCounts() {
+  if (!el.contactChannelBar) return;
+  const counts = { personal: 0, work: 0, public: 0 };
+  state.contacts.forEach((contact) => {
+    const key = getContactChannelMeta(contact).key;
+    if (key in counts) counts[key] += 1;
+  });
+  const labels = {
+    all: "全渠道",
+    personal: "个微",
+    work: "企微",
+    public: "公众号"
+  };
+  el.contactChannelBar.querySelectorAll("[data-channel-filter]").forEach((btn) => {
+    const key = btn.dataset.channelFilter || "all";
+    const label = labels[key] || key;
+    if (key === "all") {
+      btn.textContent = label;
+      return;
+    }
+    const n = counts[key] || 0;
+    btn.innerHTML = `<i aria-hidden="true"></i><span>${escapeHtml(label)}</span>${n > 0 ? `<em>${n > 99 ? "99+" : n}</em>` : ""}`;
+  });
+}
+
+function syncOrderTabBadge() {
+  const badge = document.querySelector("[data-order-tab-badge]");
+  if (!badge) return;
+  const summary = state.activeContact ? getActiveAbnormalOrderSummary() : { abnormalCount: 0 };
+  const n = Number(summary?.abnormalCount || 0);
+  badge.textContent = n > 99 ? "99+" : String(n);
+  badge.hidden = n <= 0;
+}
+
+function renderToolContextStrip() {
+  if (!el.toolContextStrip) return;
+  const contact = state.activeContact;
+  if (!contact || state.activeTool === "user") {
+    el.toolContextStrip.classList.add("is-hidden");
+    el.toolContextStrip.innerHTML = "";
+    return;
+  }
+  const rawInfo = getActiveContactInfo(contact) || {};
+  const info = mergeUserInfo(contact, rawInfo);
+  const displayName = getContactDisplayName(contact, info);
+  const vipName = info.userTypeName || "普通会员";
+  const vipTier = window.YouChatWorkbenchUx?.classifyVipTier?.(vipName) || "normal";
+  const summary = getActiveAbnormalOrderSummary();
+  const balanceText = info.balance !== undefined && info.balance !== null && info.balance !== ""
+    ? formatCurrency(info.balance)
+    : "";
+  const actionBtn = summary.abnormalCount > 0 && state.activeTool !== "order"
+    ? `<button class="tool-strip-btn is-alert" type="button" data-strip-action="abnormal">异常单 ${summary.abnormalCount}</button>`
+    : `<button class="tool-strip-btn" type="button" data-strip-action="user">客户档案</button>`;
+
+  el.toolContextStrip.innerHTML = `
+    <div class="tool-strip-left">
+      ${renderContactAvatar(contact, { className: "tool-strip-avatar", info })}
+      <strong class="tool-strip-name">${escapeHtml(displayName)}</strong>
+      <span class="user-vip-pill is-vip-${escapeAttr(vipTier)}">${escapeHtml(vipName)}</span>
+      ${renderContactTypeBadge(contact, "tool-strip-channel")}
+    </div>
+    <div class="tool-strip-right">
+      ${balanceText ? `<span class="tool-strip-balance" title="客户账户余额">${escapeHtml(balanceText)}</span>` : ""}
+      ${actionBtn}
+    </div>
+  `;
+  el.toolContextStrip.classList.remove("is-hidden");
+}
+
+function handleToolContextStripClick(event) {
+  const btn = event.target.closest("[data-strip-action]");
+  if (!btn) return;
+  const action = btn.dataset.stripAction;
+  if (action === "user") {
+    setToolTab("user");
+  } else if (action === "abnormal") {
+    openAbnormalOrdersView();
+  }
+}
+
+function renderContacts() {
+  const guestbookBar = state.listTab === "guestbook"
+    ? '<div class="guestbook-toolbar"><span>留言池待分配</span><button type="button" class="mini-action primary" data-action="access-hundred-guestbook">接入100位</button></div>'
+    : "";
+  let visibleContacts = state.contacts.filter((contact) => {
+    const cid = String(getContactId(contact) || "");
+    if (state.contactChannelFilter && state.contactChannelFilter !== "all") {
+      if (getContactChannelMeta(contact).key !== state.contactChannelFilter) return false;
+    }
+    if (state.contactFilter === "urgent") {
+      const urg = getContactUrgencyProfile(contact);
+      return urg.level === "critical" || urg.level === "high";
+    }
+    if (state.contactFilter === "unread") return getContactUnreadCount(contact) > 0;
+    if (state.contactFilter === "todo") return Boolean(contact.isTodo);
+    if (state.contactFilter === "unreplied") {
+      if (state.unrepliedContactIds instanceof Set && state.unrepliedContactIds.size > 0) {
+        return state.unrepliedContactIds.has(cid);
+      }
+      return getContactUnreadCount(contact) > 0;
+    }
+    return true;
+  });
+  if (state.contactSortMode === "urgent") {
+    const sorter = window.YouChatWorkbenchUx?.sortContactsByUrgency;
+    visibleContacts = typeof sorter === "function"
+      ? sorter(visibleContacts, (contact) => ({
+          score: getContactUrgencyProfile(contact).score,
+          unread: getContactUnreadCount(contact),
+          isTodo: Boolean(contact.isTodo),
+          sortTime: Number(contact.sortTime || 0)
+        }))
+      : [...visibleContacts];
+  }
+  renderTopbarUrgencySummary();
+  updateChannelFilterCounts();
+  const hasFilterActive = state.contactFilter !== "all" || (state.contactChannelFilter && state.contactChannelFilter !== "all");
+  const count = !hasFilterActive
+    ? (state.totalContacts || state.contacts.length)
+    : visibleContacts.length;
+  el.conversationCount.textContent = `${count} 位客户`;
+  el.contactList.tabIndex = 0;
+
+  if (!visibleContacts.length) {
+    const emptyMsg = hasFilterActive
+      ? "当前筛选条件下没有匹配会话。"
+      : "暂无真实会话数据。请确认服务器地址、端口和数据库连接。";
+    el.contactList.innerHTML = `${guestbookBar}<div class="empty-state" style="padding:16px">${emptyMsg}</div>`;
+    return;
+  }
+
+  const formatTimeFn = window.YouChatWorkbenchUx?.formatCompactContactTime;
+  el.contactList.innerHTML = guestbookBar + visibleContacts.map((contact) => {
     const active = state.activeContact && String(getContactId(state.activeContact)) === String(getContactId(contact));
     const unread = getContactUnreadCount(contact);
     const isPinned = Boolean(contact.isTodo);
     const contactId = getContactId(contact);
     const hoverActions = getContactHoverActions(contact, contactId);
-    const avatar = renderContactAvatar(contact);
+    const channelMeta = getContactChannelMeta(contact);
+    const avatarWrap = renderAvatarWithChannel(contact);
     const displayName = getContactDisplayName(contact);
     const detail = getContactListDetail(contact);
     const insight = getContactInsight(contact);
-    const urgencyClass = getContactUrgencyClass(insight);
+    const urgency = getContactUrgencyProfile(contact, insight);
+    const compactTime = typeof formatTimeFn === "function"
+      ? formatTimeFn(contact.time || "", contact.sortTime)
+      : (contact.time || "");
+    const pinBadge = isPinned
+      ? '<span class="contact-pin-icon" title="待办置顶" aria-label="待办置顶"><svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5V3h-9v2H8a1 1 0 0 1 1 1v4.76Z"/></svg></span>'
+      : "";
     return `
-      <div class="contact-card ${active ? "is-active" : ""} ${isPinned ? "is-pinned" : ""} ${unread ? "has-unread" : ""} ${urgencyClass}" data-contact-id="${escapeAttr(contactId)}" role="button" tabindex="0">
-        ${avatar}
-        <span class="contact-main">
-          <span class="contact-title-row">
-            <strong>${escapeHtml(displayName)}</strong>
-            ${renderContactTypeBadge(contact)}
-          </span>
-          <span class="contact-detail">${escapeHtml(detail)}</span>
-        </span>
-        <span class="contact-side">
-          <span class="contact-time">${escapeHtml(contact.time || "")}</span>
-          <span class="contact-status-stack">
-            ${renderContactUrgencyPill(insight)}
+      <div class="contact-card ${active ? "is-active" : ""} ${isPinned ? "is-pinned" : ""} ${unread ? "has-unread" : ""} ${escapeAttr(urgency.className)} is-channel-${escapeAttr(channelMeta.key)}" data-contact-id="${escapeAttr(contactId)}" role="button" tabindex="0">
+        ${avatarWrap}
+        <div class="contact-content">
+          <div class="contact-row-top">
+            <div class="contact-name-group">
+              <strong>${escapeHtml(displayName)}</strong>
+              ${pinBadge}
+            </div>
+            <div class="contact-row-top-right">
+              <span class="contact-time" title="${escapeAttr(contact.time || "")}">${escapeHtml(compactTime)}</span>
+              ${renderContactTypeBadge(contact)}
+            </div>
+          </div>
+          <div class="contact-row-mid">
+            <span class="contact-last">${escapeHtml(contact.lastContent || "暂无最新消息")}</span>
             ${unread ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
-          </span>
-        </span>
-        <span class="contact-last">${escapeHtml(contact.lastContent || "暂无最新消息")}</span>
-        ${isPinned ? '<span class="pin-corner" title="待办置顶"></span>' : ""}
+          </div>
+          <div class="contact-row-meta">
+            <span class="contact-detail">${escapeHtml(detail)}</span>
+            <div class="contact-row-meta-right">
+              ${urgency.waitLabel ? `<span class="contact-wait-badge is-${escapeAttr(urgency.level)}">等${escapeHtml(urgency.waitLabel)}</span>` : ""}
+              ${renderUrgencyBadge(urgency)}
+            </div>
+          </div>
+        </div>
         ${hoverActions}
       </div>
     `;
@@ -4860,6 +5630,23 @@ function isLikelySystemInsightText(text) {
   return /(提现|提取)/.test(normalized) && /(退货|退款|换货|维权|售后)/.test(normalized);
 }
 
+function getContactUrgencyProfile(contact, insight = getContactInsight(contact)) {
+  const unread = getContactUnreadCount(contact);
+  const cid = String(getContactId(contact) || "");
+  const isUnreplied = state.unrepliedContactIds instanceof Set && state.unrepliedContactIds.has(cid);
+  const activeId = String(getContactId(state.activeContact) || "");
+  const focusCount = cid && cid === activeId ? (state.focusItems?.length || 0) : 0;
+  const ux = window.YouChatWorkbenchUx;
+  if (ux?.computeContactUrgency) {
+    return ux.computeContactUrgency(contact, insight, { unread, isUnreplied, focusCount });
+  }
+  const score = getContactUrgencyScore(insight);
+  if (score >= 82) return { level: "critical", label: "紧急", className: "is-urgency-critical", reason: "", score, waitMinutes: 0, waitLabel: "" };
+  if (score >= 64) return { level: "high", label: "加急", className: "is-urgency-high", reason: "", score, waitMinutes: 0, waitLabel: "" };
+  if (score >= 38) return { level: "medium", label: "待回", className: "is-urgency-medium", reason: "", score, waitMinutes: 0, waitLabel: "" };
+  return { level: "normal", label: "", className: "is-urgency-normal", reason: "", score: 0, waitMinutes: 0, waitLabel: "" };
+}
+
 function getContactUrgencyScore(insight) {
   if (!insight || insight.kind === "safe" || insight.dismissed) return 0;
   if (insight.kind === "withdraw_refund_block") return Math.max(66, Number(insight.probability || 0));
@@ -4867,27 +5654,38 @@ function getContactUrgencyScore(insight) {
   return Number(insight.probability || 0);
 }
 
-function getContactUrgencyClass(insight) {
+function getContactUrgencyClass(insight, contact = null) {
+  if (contact) return getContactUrgencyProfile(contact, insight).className;
   const score = getContactUrgencyScore(insight);
-  if (score >= 82) return "has-ai-urgency is-urgency-danger";
-  if (score >= 64) return "has-ai-urgency is-urgency-warn";
-  if (score >= 38) return "has-ai-urgency is-urgency-notice";
-  return "has-ai-urgency is-urgency-ok";
+  if (score >= 82) return "is-urgency-critical";
+  if (score >= 64) return "is-urgency-high";
+  if (score >= 38) return "is-urgency-medium";
+  return "is-urgency-normal";
 }
 
-function renderContactUrgencyPill(insight) {
+function renderUrgencyBadge(profile, extraClass = "") {
+  if (!profile || !profile.label) return "";
+  const extra = extraClass ? ` ${escapeAttr(extraClass)}` : "";
+  const pulse = profile.level === "critical" ? '<i class="urgency-pulse" aria-hidden="true"></i>' : "";
+  return `<span class="contact-urgency-pill is-${escapeAttr(profile.level)}${extra}" title="${escapeAttr(profile.reason || profile.label)}">${pulse}${escapeHtml(profile.label)}</span>`;
+}
+
+function renderContactUrgencyPill(insight, contact = null) {
+  if (contact) return renderUrgencyBadge(getContactUrgencyProfile(contact, insight));
   const score = getContactUrgencyScore(insight);
-  const text = score >= 82 ? "紧急" : score >= 64 ? "紧张" : score >= 38 ? "关注" : "平稳";
+  if (score < 38) return "";
+  const level = score >= 82 ? "critical" : score >= 64 ? "high" : "medium";
+  const text = score >= 82 ? "紧急" : score >= 64 ? "加急" : "待回";
   const title = getWithdrawRiskSignalText(insight);
-  return `<span class="contact-urgency-pill" title="${escapeAttr(title)}">${escapeHtml(text)}</span>`;
+  return `<span class="contact-urgency-pill is-${level}" title="${escapeAttr(title)}">${escapeHtml(text)}</span>`;
 }
 
 function getContactHoverActions(contact, contactId = getContactId(contact)) {
   if (state.listTab === "guestbook") {
     return `
       <span class="contact-hover-actions">
-        <button type="button" data-contact-action="access" data-contact-id="${escapeAttr(contactId)}" title="接入" aria-label="接入"><i class="native-icon client-icon-enter" aria-hidden="true"></i></button>
-        <button type="button" data-contact-action="close" data-contact-id="${escapeAttr(contactId)}" title="关闭" aria-label="关闭"><i class="native-icon bfi-close" aria-hidden="true"></i></button>
+        <button type="button" data-contact-action="access" data-contact-id="${escapeAttr(contactId)}" title="接入" aria-label="接入">${uiIcon("enter")}</button>
+        <button type="button" data-contact-action="close" data-contact-id="${escapeAttr(contactId)}" title="关闭" aria-label="关闭">${uiIcon("close")}</button>
       </span>
     `;
   }
@@ -4895,14 +5693,14 @@ function getContactHoverActions(contact, contactId = getContactId(contact)) {
   if (state.listTab === "history") {
     return `
       <span class="contact-hover-actions single">
-        <button type="button" data-contact-action="access-history" data-contact-id="${escapeAttr(contactId)}" title="接入" aria-label="接入"><i class="native-icon client-icon-enter" aria-hidden="true"></i></button>
+        <button type="button" data-contact-action="access-history" data-contact-id="${escapeAttr(contactId)}" title="接入" aria-label="接入">${uiIcon("enter")}</button>
       </span>
     `;
   }
 
   return `
     <span class="contact-hover-actions single">
-      <button type="button" data-contact-action="close" data-contact-id="${escapeAttr(contactId)}" title="关闭" aria-label="关闭"><i class="native-icon bfi-close" aria-hidden="true"></i></button>
+      <button type="button" data-contact-action="close" data-contact-id="${escapeAttr(contactId)}" title="关闭" aria-label="关闭">${uiIcon("close")}</button>
     </span>
   `;
 }
@@ -5243,7 +6041,8 @@ async function consumeMessageViaLocalSignalR(contactId, msgId = 0) {
       apiBase: state.apiBase,
       accountId,
       contactId: Number(contactId || 0),
-      msgId: Number(msgId || 0)
+      msgId: Number(msgId || 0),
+      clientId: window.YouChatDesktopBridge?.getClientId?.() || ""
     })
   }, SIGNALR_START_TIMEOUT_MS + 3000, "local SignalR consume");
   const payload = parsePayload(await response.text());
@@ -5343,22 +6142,46 @@ async function selectContactById(id, options = {}) {
 
   if (String(getContactId(state.activeContact)) === String(id)) {
     if (isMobileWorkbench()) setMobilePanel("chat");
-    if (jumpUnread) {
-      const jumped = await jumpToUnreadInLoadedMessages();
+    const summaryBefore = focusNavigator
+      ? focusNavigator.getSummary(id, el.messageList)
+      : { pendingTotal: 0, current: 0 };
+    if (summaryBefore.pendingTotal > 0 && summaryBefore.current >= summaryBefore.pendingTotal) {
+      commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
       confirmContactReadInBackground(nextContact);
       renderContacts();
-      if (!jumped) scheduleMessageListBottom({ force: true, watchImages: true });
-    } else {
-      confirmContactReadInBackground(nextContact);
-      renderContacts();
+      scheduleMessageListBottom({ force: true, watchImages: true });
+      if (!jumpUnread) {
+        toast("当前会话重点消息已全部看完");
+      }
+      return;
+    }
+    const shouldCheckPendingFocus = Boolean(jumpUnread || state.messagesFromPreview || summaryBefore.pendingTotal > 0);
+    const focusRes = shouldCheckPendingFocus
+      ? await jumpFocusInActiveContact(jumpUnread ? "first" : "next", {
+          scope: "pending",
+          wrap: false,
+          silentIfEmpty: true
+        })
+      : { jumped: false };
+    if (focusRes.exhausted) {
+      commitActiveContactFocusWatermark({ includeVisible: true, updateDom: true });
+    }
+    confirmContactReadInBackground(nextContact);
+    renderContacts();
+    if (!focusRes.jumped) {
       scheduleMessageListBottom({ force: true, watchImages: true });
     }
     return;
   }
 
+  if (state.activeContact && String(getContactId(state.activeContact)) !== String(id)) {
+    commitActiveContactFocusWatermark({ includeVisible: true });
+  }
   state.activeContact = nextContact;
   if (isMobileWorkbench()) setMobilePanel("chat");
+  setMobileComposerToolsOpen(false);
   resetContactScopedState();
+  state.orderDeviceType = window.YouChatOrderAnomaly?.inferOrderDeviceTypesForContact?.(nextContact)?.[0] ?? 0;
   renderMessagesFromContactPreview();
   renderContacts();
   renderActive();
@@ -5369,17 +6192,25 @@ async function selectContactById(id, options = {}) {
     loadContactInfo(),
     loadToolDataForActiveTab()
   ]);
+  if (jumpUnread) {
+    const focusRes = await jumpFocusInActiveContact("first", { scope: "pending", silentIfEmpty: true });
+    if (!focusRes?.jumped && !hasUnreadMessageAnchor()) {
+      scheduleMessageListBottom({ force: true, watchImages: true });
+    }
+  } else {
+    updateFocusNavPill();
+    scheduleMessageListBottom({ force: true, watchImages: true });
+  }
   confirmContactReadInBackground(state.activeContact);
   scheduleAutoAiSuggestion({ source: "select-contact", delay: 300 });
-  if (!jumpUnread) scheduleMessageListBottom({ force: true, watchImages: true });
 }
 
 function hasUnreadMessageAnchor() {
-  return Boolean(el.messageList?.querySelector("[data-red-point='true']"));
+  return Boolean(el.messageList?.querySelector("[data-red-point='true']:not([data-focus-handled='true'])"));
 }
 
 function scrollToFirstUnreadMessage() {
-  const target = el.messageList?.querySelector("[data-red-point='true']");
+  const target = el.messageList?.querySelector("[data-red-point='true']:not([data-focus-handled='true'])");
   if (!target) return false;
   requestAnimationFrame(() => {
     target.scrollIntoView({ block: "center", inline: "nearest" });
@@ -5389,10 +6220,10 @@ function scrollToFirstUnreadMessage() {
   return true;
 }
 
-async function jumpToUnreadInActiveList(tab = state.listTab) {
+async function jumpToUnreadInActiveList(tab = state.listTab, options = {}) {
   if (tab !== state.listTab) return false;
   state.pendingUnreadJumpTab = tab;
-  const contact = await findUnreadContactInActiveList(tab);
+  const contact = await findUnreadContactInActiveList(tab, options);
   if (!contact || tab !== state.listTab) {
     state.pendingUnreadJumpTab = "";
     return false;
@@ -5406,8 +6237,8 @@ async function jumpToUnreadInActiveList(tab = state.listTab) {
   return true;
 }
 
-async function findUnreadContactInActiveList(tab = state.listTab) {
-  let contact = getFirstUnreadContact(state.contacts);
+async function findUnreadContactInActiveList(tab = state.listTab, options = {}) {
+  let contact = getFirstUnreadContact(state.contacts, options);
   let attempts = 0;
   while (!contact && state.listTab === tab && state.contactListHasMore && attempts < 6) {
     attempts += 1;
@@ -5422,7 +6253,7 @@ async function findUnreadContactInActiveList(tab = state.listTab) {
     } finally {
       state.contactListAutoLoading = false;
     }
-    contact = getFirstUnreadContact(state.contacts);
+    contact = getFirstUnreadContact(state.contacts, options);
   }
   return contact;
 }
@@ -5449,12 +6280,25 @@ function resetContactScopedState() {
   state.orders = [];
   state.orderTotal = 0;
   state.orderPage = 1;
+  state.orderContactId = null;
+  state.orderScanRunId = Number(state.orderScanRunId || 0) + 1;
+  state.orderScanning = false;
+  state.orderScanProgress = "";
+  state.highlightedOrderNo = "";
+  state.orderLookupNotice = null;
+  state.orderLookupAiResult = null;
+  state.orderLookupAiLoading = false;
+  state.alimamaLookupLoading = false;
+  state.alimamaLookupResults = null;
+  state.alimamaDiagnoseLoading = false;
+  state.alimamaDiagnoseResults = null;
   state.accountDetails = [];
   state.accountDetailsUserName = "";
   state.accountDetailTotal = 0;
   state.accountDetailPage = 1;
   state.historyMessages = [];
   state.historyContactId = null;
+  state.historyKeyword = "";
   state.historyPage = 1;
   state.historyTotal = 0;
   state.historyHasMore = false;
@@ -5462,6 +6306,8 @@ function resetContactScopedState() {
   state.historyAutoLoading = false;
   state.aiSuggestion = null;
   state.aiSuggestions = [];
+  state.aiIntentLabel = "";
+  renderAiSuggestionCard();
   if (state.aiAutoSuggestTimer) window.clearTimeout(state.aiAutoSuggestTimer);
   state.aiAutoSuggestTimer = null;
   state.aiAutoSuggestInFlightKey = "";
@@ -5508,6 +6354,13 @@ function handleGlobalContactListKeydown(event) {
 }
 
 async function handleContactListClick(event) {
+  const hundredBtn = event.target.closest('[data-action="access-hundred-guestbook"]');
+  if (hundredBtn) {
+    event.stopPropagation();
+    await accessGuestbookHundred();
+    return;
+  }
+
   const actionTarget = event.target.closest("[data-contact-action]");
   if (actionTarget) {
     event.stopPropagation();
@@ -5544,7 +6397,7 @@ function selectAdjacentContact(delta) {
   const currentIndex = Math.max(0, state.contacts.findIndex((contact) => String(getContactId(contact)) === activeId));
   const nextIndex = Math.min(state.contacts.length - 1, Math.max(0, currentIndex + delta));
   const next = state.contacts[nextIndex];
-  if (!next) return;
+  if (!next || (activeId && String(getContactId(next)) === activeId)) return;
   selectContactById(getContactId(next)).then(() => {
     focusContactCard(getContactId(next), { scroll: true });
   });
@@ -5599,13 +6452,15 @@ function renderContactAvatar(contact, options = {}) {
   const className = options.className || "";
   const classes = ["contact-photo", className].filter(Boolean).join(" ");
   const fallbackClasses = ["contact-avatar", className].filter(Boolean).join(" ");
+  const displayLabel = options.fallbackName || getContactDisplayName(contact, options.info);
   const fallbackText = options.fallbackText !== undefined
     ? options.fallbackText
-    : getInitial(options.fallbackName || getContactDisplayName(contact, options.info));
+    : getInitial(displayLabel);
+  const tone = options.tone || window.YouChatWorkbenchUx?.getAvatarPalette?.(displayLabel || getContactId(contact)) || "ocean";
   if (tagName === "img") {
-    return `<img${id} class="${escapeAttr(classes)}" src="${escapeAttr(avatar)}" alt="" data-avatar-fallback="${escapeAttr(fallbackText)}" data-avatar-class="${escapeAttr(fallbackClasses)}">`;
+    return `<img${id} class="${escapeAttr(classes)}" src="${escapeAttr(avatar)}" alt="" data-avatar-fallback="${escapeAttr(fallbackText)}" data-avatar-class="${escapeAttr(fallbackClasses)}" data-avatar-tone="${escapeAttr(tone)}">`;
   }
-  return `<span${id} class="${escapeAttr(fallbackClasses)}">${escapeHtml(fallbackText)}</span>`;
+  return `<span${id} class="${escapeAttr(fallbackClasses)}" data-avatar-tone="${escapeAttr(tone)}">${escapeHtml(fallbackText)}</span>`;
 }
 
 function handleAvatarImageError(event) {
@@ -5615,6 +6470,7 @@ function handleAvatarImageError(event) {
   if (!hasFallback) return;
   const fallback = document.createElement("span");
   fallback.className = image.dataset.avatarClass || image.className.replace("contact-photo", "contact-avatar");
+  if (image.dataset.avatarTone) fallback.dataset.avatarTone = image.dataset.avatarTone;
   fallback.textContent = image.dataset.avatarFallback;
   if (image.id) fallback.id = image.id;
   image.replaceWith(fallback);
@@ -5691,28 +6547,48 @@ function getContactRemark(contact, info = getActiveContactInfo(contact)) {
 
 function renderActive() {
   const contact = state.activeContact;
+  const wrap = el.activeAvatar?.closest(".active-contact");
   if (!contact) {
     el.activeAvatar.outerHTML = '<span id="activeAvatar" class="contact-avatar active-photo active-contact-avatar active-avatar-empty" aria-hidden="true"></span>';
     el.activeAvatar = $("activeAvatar");
+    if (wrap) delete wrap.dataset.channel;
     el.activeTitle.textContent = "请选择会话";
     el.activeMeta.textContent = "连接服务后选择左侧客户开始处理";
+    syncOrderTabBadge();
+    renderToolContextStrip();
+    syncMobileChrome();
     return;
   }
 
   renderActiveAvatar(contact);
+  const channelMeta = getContactChannelMeta(contact);
+  if (wrap) wrap.dataset.channel = channelMeta.key;
+  const urgency = getContactUrgencyProfile(contact);
   const displayName = getContactDisplayName(contact);
   const rawRemark = getContactRemark(contact);
   const remark = isSameDisplayText(rawRemark, displayName) ? "" : rawRemark;
   const displayRemark = remark ? `<span class="active-remark">（${escapeHtml(remark)}）</span>` : "";
-  el.activeTitle.innerHTML = `<span class="active-name-text">${escapeHtml(displayName)}</span>${displayRemark}${renderContactTypeBadge(contact, "active-type-badge")}`;
-  el.activeMeta.textContent = getActiveRobotMetaText(contact);
+  el.activeTitle.innerHTML = `<span class="active-name-text">${escapeHtml(displayName)}</span>${displayRemark}<span class="active-title-badges">${renderContactTypeBadge(contact, "active-type-badge")}${renderUrgencyBadge(urgency, "active-urgency-badge")}</span>`;
+  const robotName = getContactRobotName(contact) || "-";
+  const robotType = getContactRobotTypeText(contact);
+  const robotRemark = getContactRobotRemark(contact);
+  const metaParts = [
+    `<span class="active-meta-item">机器人：${escapeHtml(robotName)}</span>`,
+    robotType && robotType !== "-" ? `<span class="active-meta-item">通道：${escapeHtml(robotType)}</span>` : "",
+    robotRemark && robotRemark !== "-" && !isSameDisplayText(robotRemark, robotName)
+      ? `<span class="active-meta-item">备注：${escapeHtml(robotRemark)}</span>`
+      : ""
+  ].filter(Boolean);
+  el.activeMeta.innerHTML = metaParts.join('<span class="active-meta-sep" aria-hidden="true">·</span>');
+  syncOrderTabBadge();
+  renderToolContextStrip();
+  syncMobileChrome();
 }
 
 function renderActiveAvatar(contact) {
   const html = renderContactAvatar(contact, {
     id: "activeAvatar",
-    className: "active-photo active-contact-avatar",
-    fallbackText: ""
+    className: "active-photo active-contact-avatar"
   });
   if (el.activeAvatar.outerHTML !== html) {
     el.activeAvatar.outerHTML = html;
@@ -5787,6 +6663,7 @@ async function loadMessages(page = 1, mode = "replace", options = {}) {
       state.messageHasMore = false;
     }
     state.messagesFromPreview = nextMessagesFromPreview;
+    focusNavigator?.rememberFocusMessages(contactId, state.messages, getMessageKey);
 
     state.messageLoading = false;
     const shouldScrollBottom = !jumpUnread && (forceBottom || (mode === "replace" && (!keepPosition || wasNearBottom)));
@@ -5813,6 +6690,7 @@ async function loadMessages(page = 1, mode = "replace", options = {}) {
       scheduleAutoAiSuggestion({ source: `messages:${mode}` });
     }
     scheduleWithdrawRiskScan({ deep: mode !== "append", source: `messages:${mode}` });
+    schedulePassiveOrderBadgeHydration({ source: `messages:${mode}` });
   } catch (error) {
     if (page === 1) {
       if (redOnly) {
@@ -5943,13 +6821,30 @@ function normalizeMessage(item, index) {
     item.id,
     `message-${index}`
   );
+  const direction = systemNotice ? "system" : ai ? "ai" : outgoing ? "outgoing" : "incoming";
+  const messageKey = buildMessageKey(item, index, stableId);
+  const contactId = String(item.contactId || getContactId(state.activeContact) || "");
+  const isRemembered = Boolean(focusNavigator && contactId && focusNavigator.isRemembered(contactId, messageKey));
+  const focusInfo = window.YouChatFocusNavigator?.computeFocusInfo
+    ? window.YouChatFocusNavigator.computeFocusInfo({
+        ...item,
+        direction,
+        content: contentText,
+        isFocusMessage: Boolean(item.isFocusMessage || isRemembered),
+        focusReason: item.focusReason
+      })
+    : { isFocus: Boolean(item.isRedPoint || item.isRedpoint), reason: "重点消息" };
   return {
     ...item,
     id: stableId,
     rawId: item.id,
-    messageKey: buildMessageKey(item, index, stableId),
-    direction: systemNotice ? "system" : ai ? "ai" : outgoing ? "outgoing" : "incoming",
+    messageKey,
+    direction,
+    msgSource: source,
+    isRobot: source === "1" || Boolean(item.isRobot),
     isSystemNotice: systemNotice,
+    isFocusMessage: focusInfo.isFocus,
+    focusReason: focusInfo.reason,
     sender: item.senderName || item.accountName || item.displayName || getMessageSenderName(source, outgoing),
     time: formatTime(timeRaw),
     sortTime: getTimeValue(timeRaw),
@@ -6198,24 +7093,60 @@ function renderMessages(scrollMode = "none") {
       </div>
       <div class="empty-state">${emptyText}</div>
     `;
+    syncScrollBottomButton();
     return;
   }
 
   const messages = state.messages;
+  const orderMatchResult = computeActiveConversationOrderMatches(messages);
   const filterSummary = redOnly
     ? `<div class="message-filter-summary">已按悠聊红点配置加载 ${messages.length} 条</div>`
     : "";
+  const orderChainBar = renderChatOrderChainBar(orderMatchResult);
   el.messageList.innerHTML = [
     `<div class="message-load-row"><button class="mini-action" type="button" data-action="load-more-messages" ${state.messageHasMore && !state.messageLoading ? "" : "disabled"}>${state.messageLoading ? "加载中..." : state.messageHasMore ? "加载更多" : "没有更早记录"}</button></div>`,
     filterSummary,
+    orderChainBar,
     '<div class="day-divider">聊天记录</div>',
-    ...messages.map((message) => renderMessageBubble(message))
+    ...messages.map((message, index) => {
+      const msgKey = getMessageKey(message, index);
+      return renderMessageBubble(message, {
+        index,
+        msgKey,
+        orderMatch: orderMatchResult?.byMsgKey?.[msgKey] || null
+      });
+    })
   ].join("");
 
+  const activeId = getContactId(state.activeContact);
+  if (activeId) focusNavigator?.rememberFocusMessages(activeId, state.messages, getMessageKey);
+  updateFocusNavPill();
   if (scrollMode === "bottom") {
     scrollElementToBottom(el.messageList, { force: true, watchImages: true });
   }
+  requestAnimationFrame(syncScrollBottomButton);
   hydrateVisibleLinkCards(el.messageList);
+}
+
+function renderMessageHoverActions(message, isOutgoing, isRobot, isRichCard, options = {}) {
+  if (options.compact || !message?.content) return "";
+  const msgKey = options.msgKey || getMessageKey(message, options.index ?? 0);
+  const orderNos = window.YouChatWorkbenchUx?.extractOrderNumbers?.(message.content) || [];
+  const actions = [
+    '<button class="msg-hover-btn" type="button" data-msg-action="copy" title="复制消息内容">复制</button>'
+  ];
+  if (!isOutgoing && !isRichCard) {
+    actions.push('<button class="msg-hover-btn" type="button" data-msg-action="ai-reply" title="针对该消息生成 AI 建议">AI回</button>');
+  }
+  if (isOutgoing && !isRobot && !isRichCard) {
+    actions.push('<button class="msg-hover-btn" type="button" data-msg-action="save-skill" title="沉淀到话术库">存话术</button>');
+  }
+  if (orderNos.length) {
+    actions.push(`<button class="msg-hover-btn is-order" type="button" data-msg-action="lookup-order" data-order-no="${escapeAttr(orderNos[0])}" data-msg-key="${escapeAttr(msgKey)}" title="结合上下文在订单面板查看 ${escapeAttr(orderNos[0])}">查单</button>`);
+  } else if (options.orderMatch?.signal?.isOrderNumberFreePayment) {
+    actions.push(`<button class="msg-hover-btn is-order" type="button" data-msg-action="guess-order" data-msg-key="${escapeAttr(msgKey)}" title="结合商品名、实付金额与时间自动猜单匹配">猜单</button>`);
+  }
+  return `<div class="msg-hover-actions" role="toolbar" aria-label="消息快捷操作">${actions.join("")}</div>`;
 }
 
 function renderMessageBubble(message, options = {}) {
@@ -6223,20 +7154,45 @@ function renderMessageBubble(message, options = {}) {
     return renderSystemNotice(message);
   }
   const isOutgoing = message.direction === "outgoing" || message.direction === "ai";
-  const avatar = renderMessageAvatar(message, isOutgoing);
-  const classes = ["message", message.direction || "incoming", options.compact ? "is-compact" : ""].filter(Boolean).join(" ");
+  const isRobot = Boolean(
+    message.isRobot
+    || String(message.source || "") === "1"
+    || String(message.msgSource || "") === "1"
+  );
+  const avatar = renderMessageAvatar(message, isOutgoing, isRobot);
+  const isFocus = Boolean(message.isFocusMessage || message.isRedPoint || message.isRedpoint);
+  const isFocusHandled = Boolean(isFocus && message.isFocusHandled);
+  const focusReason = message.focusReason || (isFocus ? "重点消息" : "");
+  const classes = [
+    "message",
+    message.direction || "incoming",
+    isOutgoing ? (isRobot ? "is-robot" : "is-human-agent") : "",
+    options.compact ? "is-compact" : "",
+    isFocus ? "is-focus-msg" : "",
+    isFocusHandled ? "is-focus-handled" : ""
+  ].filter(Boolean).join(" ");
   const isRichCard = shouldRenderRichMessageCard(message);
+  const msgKey = options.msgKey || getMessageKey(message, options.index ?? 0);
+  const orderStrip = !options.compact && options.orderMatch
+    ? renderMessageOrderStrip(options.orderMatch, msgKey)
+    : "";
   const body = `
     <div class="message-body">
       <div class="message-meta">
         <span class="message-sender">${escapeHtml(message.sender || "")}</span>
+        ${isOutgoing && isRobot && !options.compact ? '<span class="msg-role-tag">机器人</span>' : ""}
+        ${isFocus && !options.compact ? `<span class="focus-msg-tag">${escapeHtml(isFocusHandled ? `已看 · ${focusReason}` : focusReason)}</span>` : ""}
         <time>${escapeHtml(message.time || "")}</time>
       </div>
-      <div class="message-content${isRichCard ? " has-rich-card" : ""}">${renderMessageContent(message)}</div>
+      <div class="message-content-wrap">
+        <div class="message-content${isRichCard ? " has-rich-card" : ""}">${renderMessageContent(message, { msgKey })}</div>
+        ${renderMessageHoverActions(message, isOutgoing, isRobot, isRichCard, { ...options, msgKey })}
+      </div>
+      ${orderStrip}
     </div>
   `;
   return `
-    <article class="${escapeAttr(classes)}" data-red-point="${message.isRedPoint || message.isRedpoint ? "true" : "false"}">
+    <article class="${escapeAttr(classes)}" data-msg-key="${escapeAttr(msgKey)}" data-red-point="${message.isRedPoint || message.isRedpoint ? "true" : "false"}" data-focus-msg="${!options.compact && isFocus ? "true" : "false"}" data-focus-handled="${!options.compact && isFocusHandled ? "true" : "false"}" data-focus-reason="${escapeAttr(focusReason)}">
       ${isOutgoing ? `${body}${avatar}` : `${avatar}${body}`}
     </article>
   `;
@@ -6251,14 +7207,26 @@ function renderSystemNotice(message) {
   `;
 }
 
-function renderMessageAvatar(message, isOutgoing) {
+function renderMessageAvatar(message, isOutgoing, isRobot = false) {
   if (!isOutgoing) return renderContactAvatar(state.activeContact);
-  const avatarText = message.direction === "ai" ? "AI" : "服";
-  return `<span class="contact-avatar">${escapeHtml(avatarText)}</span>`;
+  const avatarText = message.direction === "ai" ? "AI" : isRobot ? "机" : "服";
+  const tone = message.direction === "ai" || isRobot ? "violet" : "ocean";
+  return `<span class="contact-avatar" data-avatar-tone="${tone}">${escapeHtml(avatarText)}</span>`;
 }
 
-function renderMessageContent(message) {
+function isBindGuardTriggerContent(content = "") {
+  const str = String(content || "").trim();
+  if (!str) return false;
+  const markers = state.taobaoBindGuardStatus?.settings?.triggerMarkers || ["1e67c16aab15424eb6a8776443087c88.png"];
+  const lower = str.toLowerCase();
+  return markers.some((m) => lower.includes(String(m).toLowerCase()));
+}
+
+function renderMessageContent(message, options = {}) {
   const content = message.content || "";
+  if (isBindGuardTriggerContent(content)) {
+    return `<div class="bind-guard-trigger-chip"><strong>⚡ 订单5分钟未绑上触发信号</strong><span>已联动淘宝 AI 自动查单与核验图闭环（原图床图片已失效）</span></div>`;
+  }
   if (message.contentType === 1 || isImageUrl(content)) {
     const imageUrl = normalizeImageUrl(content);
     const displayImageUrl = getDisplayMediaUrl(imageUrl);
@@ -6270,7 +7238,7 @@ function renderMessageContent(message) {
   if (miniCard) return renderMessageMiniProgramCard(miniCard);
   const linkCard = buildMessageLinkCard(message);
   if (linkCard) return renderMessageLinkCard(linkCard, message);
-  return linkifyMessageText(content);
+  return linkifyMessageText(content, options);
 }
 
 function shouldRenderRichMessageCard(message) {
@@ -6392,29 +7360,40 @@ function buildAppDeepLinkCard(message) {
 function renderMessageLinkCard(card, message) {
   const hasImage = Boolean(card.image);
   const previewUrl = card.url || "";
-  const status = card.status || (card.url && state.linkPreviewCache[card.url]?.loading ? "正在获取预览" : card.video ? "可预览视频" : "网页预览");
+  const status = card.status || (card.url && state.linkPreviewCache[card.url]?.loading ? "正在获取预览" : card.video ? "可预览视频" : "网页链接");
   const host = getUrlHost(card.url) || getDeepLinkDisplayHost(card.rawUrl);
   const fallbackText = (host || "LINK").slice(0, 4).toUpperCase();
+  const titleText = card.title || host || "链接卡片";
+  const descText = card.desc || previewUrl || card.rawUrl || status;
+  const sourceLabel = card.siteName || host || status;
   const cardAttrs = card.url
     ? ` data-link-card="${escapeAttr(card.url)}" data-message-id="${escapeAttr(message.id || "")}"`
     : ` data-message-id="${escapeAttr(message.id || "")}"`;
+  const bodyAction = previewUrl
+    ? ` data-link-preview="${escapeAttr(previewUrl)}" role="button" tabindex="0" title="点击预览：${escapeAttr(previewUrl)}"`
+    : (card.rawUrl ? ` data-copy="${escapeAttr(card.rawUrl)}" role="button" tabindex="0" title="点击复制：${escapeAttr(card.rawUrl)}"` : "");
+  const linkIcon = '<svg class="card-brand-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 8h11M8 2a8.2 8.2 0 0 1 0 12M8 2a8.2 8.2 0 0 0 0 12" stroke="currentColor" stroke-width="1.2"/></svg>';
   return `
     <article class="message-link-card ${card.isDeepLink ? "is-deep-link" : "is-web-card"}"${cardAttrs}>
-      ${previewUrl ? `<button class="link-card-detail" type="button" data-link-preview="${escapeAttr(previewUrl)}">详情</button>` : ""}
-      <div class="link-card-main">
-        <div class="link-card-copy">
-          <strong>${escapeHtml(card.title || getUrlHost(card.url) || "链接卡片")}</strong>
-          ${card.desc ? `<p>${escapeHtml(card.desc)}</p>` : previewUrl ? `<p>${escapeHtml(previewUrl)}</p>` : card.rawUrl ? `<p>${escapeHtml(card.rawUrl)}</p>` : ""}
-          <span>${escapeHtml(card.siteName || host || status)}</span>
-        </div>
-        <div class="link-card-thumb ${hasImage ? "" : "is-empty"} ${card.imageKind === "site-logo" ? "is-site-logo" : ""}">
-          ${hasImage ? `<img src="${escapeAttr(getDisplayMediaUrl(card.image))}" alt="${escapeAttr(card.siteBrand || card.siteName || "网站")}"${card.imageFallback ? ` onerror="this.onerror=null;this.src='${escapeAttr(card.imageFallback)}';"` : ""}>` : `<span>${escapeHtml(fallbackText)}</span>`}
+      <div class="link-card-body"${bodyAction}>
+        <strong class="link-card-title" title="${escapeAttr(titleText)}">${escapeHtml(titleText)}</strong>
+        <div class="link-card-row">
+          <p class="link-card-desc">${escapeHtml(descText)}</p>
+          <div class="link-card-thumb${hasImage ? "" : " is-empty"}${card.imageKind === "site-logo" ? " is-site-logo" : ""}">
+            ${hasImage ? `<img src="${escapeAttr(getDisplayMediaUrl(card.image))}" alt="${escapeAttr(card.siteBrand || card.siteName || "网站")}"${card.imageFallback ? ` onerror="this.onerror=null;this.src='${escapeAttr(card.imageFallback)}';"` : ""}>` : `<span>${escapeHtml(fallbackText)}</span>`}
+          </div>
         </div>
       </div>
-      <div class="link-card-actions">
-        <span>${escapeHtml(status)}</span>
-        ${card.url ? `<button class="mini-action ghost" type="button" data-open-link="${escapeAttr(card.url)}">打开</button>` : ""}
-        ${card.rawUrl || card.url ? `<button class="mini-action ghost" type="button" data-copy="${escapeAttr(card.rawUrl || card.url)}"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>` : ""}
+      <div class="link-card-footer">
+        <div class="link-card-source" title="${escapeAttr(previewUrl || card.rawUrl || sourceLabel)}">
+          ${linkIcon}
+          <span>${escapeHtml(sourceLabel)}</span>
+        </div>
+        <div class="link-card-ops">
+          ${previewUrl ? `<button class="card-op-btn" type="button" data-link-preview="${escapeAttr(previewUrl)}" title="弹窗预览网页">详情</button>` : ""}
+          ${card.url ? `<button class="card-op-btn is-accent" type="button" data-open-link="${escapeAttr(card.url)}" title="新窗口打开链接">打开</button>` : ""}
+          ${card.rawUrl || card.url ? `<button class="card-op-btn is-icon" type="button" data-copy="${escapeAttr(card.rawUrl || card.url)}" title="复制链接" aria-label="复制链接">${uiIcon("copy")}</button>` : ""}
+        </div>
       </div>
     </article>
   `;
@@ -6494,46 +7473,57 @@ function buildMessageMiniProgramCard(message) {
 }
 
 function renderMessageMiniProgramCard(card) {
+  const miniGlyphSvg = '<svg class="mini-brand-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.6 10.6a2.3 2.3 0 0 1-2.3-2.3 2.3 2.3 0 0 1 2.3-2.3h.6a1.8 1.8 0 0 1 1.8 1.8v2.7a2.3 2.3 0 0 0 4.6 0 2.3 2.3 0 0 0-2.3-2.3h-.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="8" r="6.3" stroke="currentColor" stroke-width="1.2" opacity="0.28"/></svg>';
+  const appBadge = card.appIcon
+    ? `<img src="${escapeAttr(getDisplayMediaUrl(card.appIcon))}" alt="" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid';"><span class="mini-card-app-mark" style="display:none" aria-hidden="true">${miniGlyphSvg}</span>`
+    : `<span class="mini-card-app-mark" aria-hidden="true">${miniGlyphSvg}</span>`;
+  const coverAction = card.url
+    ? ` data-link-preview="${escapeAttr(card.url)}" role="button" tabindex="0" title="预览链接"`
+    : (!card.imagePlaceholder && card.image ? ` data-image-preview="${escapeAttr(getDisplayMediaUrl(card.image))}" role="button" tabindex="0" title="查看大图"` : "");
   return `
     <article class="message-mini-card">
       <div class="mini-card-app">
-        ${card.appIcon ? `<img src="${escapeAttr(getDisplayMediaUrl(card.appIcon))}" alt="">` : '<span class="mini-card-app-mark" aria-hidden="true"></span>'}
+        ${appBadge}
         <span>${escapeHtml(card.appName || "小程序")}</span>
       </div>
-      <strong class="mini-card-heading">${escapeHtml(card.title || card.desc || "小程序")}</strong>
-      <div class="mini-card-cover${card.imagePlaceholder ? " is-placeholder" : ""}">
-        <img src="${escapeAttr(getDisplayMediaUrl(card.image))}" alt=""${card.imageFallback ? ` onerror="this.onerror=null;this.src='${escapeAttr(card.imageFallback)}';"` : ""}>
+      <strong class="mini-card-heading" title="${escapeAttr(card.title || card.desc || "小程序")}">${escapeHtml(card.title || card.desc || "小程序")}</strong>
+      <div class="mini-card-cover${card.imagePlaceholder ? " is-placeholder" : ""}"${coverAction}>
+        <img src="${escapeAttr(getDisplayMediaUrl(card.image))}" alt="${escapeAttr(card.title || card.appName || "小程序封面")}"${card.imageFallback ? ` onerror="this.onerror=null;this.src='${escapeAttr(card.imageFallback)}';"` : ""}>
       </div>
       <div class="mini-card-footer">
-        <span class="mini-card-mark" aria-hidden="true"></span>
-        <span>小程序</span>
-        ${card.url ? `<button class="mini-action ghost" type="button" data-open-link="${escapeAttr(card.url)}">打开</button>` : ""}
-        ${card.url ? `<button class="mini-action ghost" type="button" data-copy="${escapeAttr(card.url)}"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>` : ""}
-        ${!card.url && card.pagePath ? `<button class="mini-action ghost" type="button" data-copy="${escapeAttr(card.pagePath)}"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>` : ""}
+        <div class="mini-card-brand-foot">
+          ${miniGlyphSvg}
+          <span>小程序</span>
+        </div>
+        <div class="mini-card-ops">
+          ${card.url ? `<button class="card-op-btn is-accent" type="button" data-open-link="${escapeAttr(card.url)}">打开</button>` : ""}
+          ${card.url ? `<button class="card-op-btn is-icon" type="button" data-copy="${escapeAttr(card.url)}" title="复制小程序链接" aria-label="复制小程序链接">${uiIcon("copy")}</button>` : ""}
+          ${!card.url && card.pagePath ? `<button class="card-op-btn is-icon" type="button" data-copy="${escapeAttr(card.pagePath)}" title="复制页面路径" aria-label="复制页面路径">${uiIcon("copy")}</button>` : ""}
+        </div>
       </div>
     </article>
   `;
 }
 
 function getMiniProgramPlaceholderDataUrl(appName = "小程序", title = "") {
-  const label = String(appName || "小程序").slice(0, 6);
-  const headline = String(title || "小程序").slice(0, 12);
+  const label = String(appName || "小程序").slice(0, 10);
+  const headline = String(title || "点击查看详情").slice(0, 14);
   const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270">
+    <svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
       <defs>
         <linearGradient id="mini-bg" x1="0" x2="1" y1="0" y2="1">
-          <stop offset="0" stop-color="#eefbf4"/>
-          <stop offset="1" stop-color="#eaf3ff"/>
+          <stop offset="0" stop-color="#f1f5ff"/>
+          <stop offset="1" stop-color="#eefcf6"/>
         </linearGradient>
       </defs>
-      <rect width="480" height="270" rx="8" fill="url(#mini-bg)"/>
-      <rect x="42" y="36" width="396" height="198" rx="10" fill="#ffffff" stroke="#d7e3ef"/>
-      <circle cx="240" cy="112" r="34" fill="#22c55e"/>
-      <circle cx="225" cy="108" r="8" fill="#ffffff"/>
-      <circle cx="255" cy="108" r="8" fill="#ffffff"/>
-      <path d="M224 132c12 10 24 10 36 0" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-width="7"/>
-      <text x="240" y="176" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="28" font-weight="700" fill="#1f2937">${escapeSvgText(headline)}</text>
-      <text x="240" y="209" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="17" fill="#68758a">${escapeSvgText(label)}</text>
+      <rect width="400" height="320" fill="url(#mini-bg)"/>
+      <circle cx="340" cy="48" r="76" fill="#6366f1" opacity="0.06"/>
+      <circle cx="64" cy="274" r="64" fill="#10b981" opacity="0.07"/>
+      <rect x="28" y="34" width="344" height="252" rx="18" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+      <circle cx="200" cy="116" r="30" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.5"/>
+      <path d="M188 128a11 11 0 0 1 0-22h4a8 8 0 0 1 8 8v12a11 11 0 0 0 22 0 11 11 0 0 0-11-11h-4" fill="none" stroke="#4f46e5" stroke-width="5" stroke-linecap="round"/>
+      <text x="200" y="184" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="22" font-weight="700" fill="#0f172a">${escapeSvgText(headline)}</text>
+      <text x="200" y="218" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, Arial, sans-serif" font-size="14" fill="#64748b">${escapeSvgText(label)} · 微信小程序</text>
     </svg>
   `.trim();
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -6593,6 +7583,7 @@ function buildMessageFileCard(message) {
 
 function renderMessageFileCard(card) {
   const icon = getFileIconMeta(card.extension);
+  const fileGlyph = '<svg class="card-brand-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3"/><path d="M9 2v3.5h3.5" stroke="currentColor" stroke-width="1.2"/></svg>';
   return `
     <article class="message-file-card">
       <div class="file-card-main">
@@ -6603,10 +7594,14 @@ function renderMessageFileCard(card) {
         <span class="file-card-icon ${escapeAttr(icon.className)}">${escapeHtml(icon.label)}</span>
       </div>
       <div class="file-card-footer">
-        <span class="file-card-source-icon" aria-hidden="true"></span>
-        <span>${escapeHtml(card.source || "文件消息")}</span>
-        ${card.url ? `<button class="mini-action ghost" type="button" data-open-link="${escapeAttr(card.url)}">打开</button>` : ""}
-        ${card.url ? `<button class="mini-action ghost" type="button" data-copy="${escapeAttr(card.url)}"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>` : `<button class="mini-action ghost" type="button" data-copy="${escapeAttr(card.title)}"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>`}
+        <div class="file-card-source">
+          ${fileGlyph}
+          <span>${escapeHtml(card.source || "文件消息")}</span>
+        </div>
+        <div class="file-card-ops">
+          ${card.url ? `<button class="card-op-btn is-accent" type="button" data-open-link="${escapeAttr(card.url)}">打开</button>` : ""}
+          ${card.url ? `<button class="card-op-btn is-icon" type="button" data-copy="${escapeAttr(card.url)}" title="复制文件链接" aria-label="复制文件链接">${uiIcon("copy")}</button>` : `<button class="card-op-btn is-icon" type="button" data-copy="${escapeAttr(card.title)}" title="复制文件名" aria-label="复制文件名">${uiIcon("copy")}</button>`}
+        </div>
       </div>
     </article>
   `;
@@ -7170,7 +8165,7 @@ function renderEmojiGlyph(token, options = {}) {
   return `<span class="${escapeAttr(className)}" style="${sizeStyle}--emoji-x:${emoji.x}px;--emoji-y:${emoji.y}px;" data-emoji-token="${escapeAttr(token)}" aria-hidden="true"></span>`;
 }
 
-function renderInlineTextWithEmojiAndLinks(content) {
+function renderInlineTextWithEmojiAndLinks(content, options = {}) {
   const text = String(content || "");
   if (!text) return "";
   const matches = [];
@@ -7201,6 +8196,17 @@ function renderInlineTextWithEmojiAndLinks(content) {
   }
   EMOJI_TOKEN_PATTERN.lastIndex = 0;
 
+  if (window.YouChatWorkbenchUx?.extractOrderNumbersWithOffsets) {
+    window.YouChatWorkbenchUx.extractOrderNumbersWithOffsets(text).forEach((hit) => {
+      matches.push({
+        start: hit.start,
+        end: hit.end,
+        type: "order",
+        orderNo: hit.orderNo
+      });
+    });
+  }
+
   matches.sort((a, b) => a.start - b.start || b.end - a.end);
   let cursor = 0;
   let html = "";
@@ -7215,6 +8221,9 @@ function renderInlineTextWithEmojiAndLinks(content) {
         : label;
     } else if (match.type === "emoji") {
       html += renderEmojiGlyph(match.raw, { className: "message-emoji-icon", size: 20 });
+    } else if (match.type === "order") {
+      const msgKeyAttr = options.msgKey ? ` data-msg-key="${escapeAttr(options.msgKey)}"` : "";
+      html += `<button class="inline-order-chip" type="button" data-inline-order-lookup="${escapeAttr(match.orderNo)}"${msgKeyAttr} title="结合上下文智能定位平台并在订单面板检索该单号">${escapeHtml(match.orderNo)}<em>查单</em></button>`;
     }
     cursor = match.end;
   }
@@ -7230,8 +8239,8 @@ function getUrlHost(url) {
   }
 }
 
-function linkifyMessageText(content) {
-  return renderInlineTextWithEmojiAndLinks(content);
+function linkifyMessageText(content, options = {}) {
+  return renderInlineTextWithEmojiAndLinks(content, options);
 }
 
 function hydrateVisibleLinkCards(root) {
@@ -7455,7 +8464,7 @@ function handlePreviewClickTarget(event) {
   const copyTarget = event.target.closest("[data-copy]");
   if (copyTarget) {
     event.preventDefault();
-    copyToClipboard(copyTarget.dataset.copy || "");
+    copyToClipboard(copyTarget.dataset.copy || "", copyTarget);
     return true;
   }
 
@@ -7463,15 +8472,81 @@ function handlePreviewClickTarget(event) {
 }
 
 function handleMessageListClick(event) {
+  const inlineOrderTarget = event.target.closest("[data-inline-order-lookup]");
+  if (inlineOrderTarget) {
+    event.preventDefault();
+    const article = inlineOrderTarget.closest("article[data-msg-key]");
+    lookupOrderNumberInPanel(inlineOrderTarget.dataset.inlineOrderLookup || "", {
+      msgKey: inlineOrderTarget.dataset.msgKey || article?.dataset?.msgKey || ""
+    });
+    return;
+  }
+
+  const msgActionBtn = event.target.closest("[data-msg-action]");
+  if (msgActionBtn) {
+    event.preventDefault();
+    const action = msgActionBtn.dataset.msgAction || "";
+    const article = msgActionBtn.closest("article[data-msg-key]");
+    const msgKey = msgActionBtn.dataset.msgKey || article?.dataset?.msgKey || "";
+    if (action === "lookup-order") {
+      lookupOrderNumberInPanel(msgActionBtn.dataset.orderNo || "", { msgKey });
+      article?.classList.remove("is-mobile-actions-open");
+      return;
+    }
+    if (action === "guess-order") {
+      guessAndLookupOrderForMessage(msgKey);
+      article?.classList.remove("is-mobile-actions-open");
+      return;
+    }
+    const msgIdx = state.messages.findIndex((item, idx) => getMessageKey(item, idx) === msgKey);
+    const msg = msgIdx >= 0 ? state.messages[msgIdx] : null;
+    if (!msg) return;
+    if (action === "copy") {
+      copyToClipboard(msg.content || "", msgActionBtn);
+    } else if (action === "ai-reply") {
+      requestAiRelaySuggestions({ silent: false, source: "message-reply", focusText: msg.content || "" });
+    } else if (action === "save-skill") {
+      let prevInbound = "";
+      for (let i = msgIdx - 1; i >= 0; i -= 1) {
+        if (state.messages[i]?.direction === "incoming" && state.messages[i]?.content) {
+          prevInbound = state.messages[i].content;
+          break;
+        }
+      }
+      showSaveSkillModal(null, { prompt: prevInbound, reply: msg.content || "" });
+    }
+    article?.classList.remove("is-mobile-actions-open");
+    return;
+  }
+
   if (handlePreviewClickTarget(event)) return;
 
   const target = event.target.closest("[data-action]");
-  if (!target || target.dataset.action !== "load-more-messages") return;
-  if (!state.messageHasMore || state.messageLoading) return;
-  loadMessages(state.messagePage + 1, "append");
+  if (target && target.dataset.action === "load-more-messages") {
+    if (!state.messageHasMore || state.messageLoading) return;
+    loadMessages(state.messagePage + 1, "append");
+    return;
+  }
+  if (target && target.dataset.action === "sync-chat-order-status") {
+    syncActiveChatOrderStatuses({ force: true });
+    return;
+  }
+
+  if (isMobileWorkbench() || window.innerHeight <= 520) {
+    const bubble = event.target.closest("article.message[data-msg-key]");
+    const ignored = event.target.closest("a, button, input, img, .inline-order-chip, .msg-order-strip, .msg-order-status-badge, .msg-hover-actions");
+    const wasOpen = Boolean(bubble && bubble.classList.contains("is-mobile-actions-open"));
+    el.messageList?.querySelectorAll(".message.is-mobile-actions-open").forEach((node) => {
+      node.classList.remove("is-mobile-actions-open");
+    });
+    if (bubble && !ignored && !wasOpen) {
+      bubble.classList.add("is-mobile-actions-open");
+    }
+  }
 }
 
 function handleMessageListScroll() {
+  syncScrollBottomButton();
   if (state.messageAutoLoading || state.messageLoading || !state.messageHasMore) return;
   if (el.messageList.scrollTop > 40) return;
   state.messageAutoLoading = true;
@@ -7520,7 +8595,8 @@ function handleContactListScroll() {
 
 function handleReplyInput() {
   syncInlineDraftImages();
-  triggerDraftAiOptimize();
+  updateComposerStatus();
+  syncSlashMenuFromComposer();
 }
 
 function syncInlineDraftImages() {
@@ -7538,6 +8614,31 @@ function syncInlineDraftImages() {
 }
 
 function handleReplyKeydown(event) {
+  if (state.slashMenu?.open) {
+    const count = state.slashMenu.items?.length || 0;
+    if (event.key === "ArrowDown" && count) {
+      event.preventDefault();
+      state.slashMenu.activeIndex = (state.slashMenu.activeIndex + 1) % count;
+      renderSlashMenu();
+      return;
+    }
+    if (event.key === "ArrowUp" && count) {
+      event.preventDefault();
+      state.slashMenu.activeIndex = (state.slashMenu.activeIndex - 1 + count) % count;
+      renderSlashMenu();
+      return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.isComposing && count) {
+      event.preventDefault();
+      applySlashMenuSelection(state.slashMenu.activeIndex);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSlashMenu();
+      return;
+    }
+  }
   if (event.key !== "Enter" || event.isComposing) return;
   const shouldSend = state.sendMode === "ctrl-enter" ? event.ctrlKey || event.metaKey : !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
   const shouldInsertLine = state.sendMode === "enter" ? event.ctrlKey || event.metaKey : !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -7672,6 +8773,7 @@ async function sendText() {
       const allText = blocks.filter((b) => b.type === "text").map((b) => b.content).join("\n").trim();
       setReplyTextContent("");
       clearDraftImages();
+      setMobileComposerToolsOpen(false);
       clearAiSuggestion();
       touchActiveContact(allText || (allImageUrls.length ? "[image]" : ""));
       markContactRead(state.activeContact);
@@ -7737,12 +8839,14 @@ function resolveManualReplySkillTarget(latest = getLatestActionableInboundMessag
 async function sendChatContent({ content, contentType = 0 }) {
   const contactId = getContactId(state.activeContact);
   if (!contactId || !content) throw new Error("缺少会话或消息内容");
-  return api("/ChatContent/SendMsg", {
+  const res = await api("/ChatContent/SendMsg", {
     contactId,
     content,
     accountId: getAccountId(state.activeContact),
     contentType
   });
+  commitActiveContactFocusWatermark({ acknowledgeAll: true, updateDom: true });
+  return res;
 }
 
 function assertActiveContact() {
@@ -7922,7 +9026,6 @@ function addDraftImages(files, source = "图片") {
     });
   });
   renderDraftImages();
-  triggerDraftAiOptimize();
   toast(`${source}已加入待发送${accepted.length > 1 ? `（${accepted.length} 张）` : ""}${skipped ? `，已达到 9 张上限` : ""}。`);
 }
 
@@ -7946,7 +9049,6 @@ function removeDraftImage(id) {
     el.replyText.querySelectorAll(`[data-image-id="${CSS.escape(id)}"]`).forEach((el2) => el2.remove());
   }
   renderDraftImages();
-  triggerDraftAiOptimize();
 }
 
 function clearDraftImages() {
@@ -7971,7 +9073,7 @@ function renderDraftImages() {
     ...trayImages.map((image, index) => `
     <figure class="draft-image" title="${escapeAttr(image.name)}">
       <img src="${escapeAttr(image.url)}" alt="待发送图片 ${index + 1}">
-      <button type="button" data-remove-draft-image="${escapeAttr(image.id)}" aria-label="移除图片"><i class="native-icon bfi-close" aria-hidden="true"></i></button>
+      <button type="button" data-remove-draft-image="${escapeAttr(image.id)}" aria-label="移除图片">${uiIcon("close")}</button>
     </figure>
   `),
     hasTrayImages ? `<span class="draft-image-count">共 ${state.draftImages.length} 个图片</span>` : ""
@@ -8127,31 +9229,40 @@ async function uploadChatImage(file) {
     proxyError = error;
     log("local oss upload failed", { error: error.message, objectKey });
     if (error.noBrowserFallback) throw new Error(formatImageUploadFailure(error));
-    if (isImageUploadTimeout(error)) {
-      throw new Error(formatImageUploadFailure(error));
+  }
+
+  const isQiniu = Boolean(config.qnToken || config.qiniuToken || config.uploadToken) || /qiniup\.com/i.test(endpoint);
+  const directCandidates = [endpoint];
+  if (isQiniu) {
+    for (const fallbackUrl of ["https://upload-z0.qiniup.com/", "https://up-z0.qiniup.com/"]) {
+      if (!directCandidates.includes(fallbackUrl)) directCandidates.push(fallbackUrl);
     }
   }
 
-  try {
-    setSendingStage("正在通过浏览器直传图片...");
-    const uploadForm = buildOssUploadForm(config, objectKey, uploadFile, uploadFileName);
-    const response = await fetchWithTimeout(endpoint, {
-      method: "POST",
-      body: uploadForm
-    }, IMAGE_UPLOAD_TIMEOUT_MS, "image upload");
-    const text = await response.text();
-    log("oss upload response", { status: response.status, response: text.slice(0, 600) });
-    if (!response.ok) throw new Error(`OSS 上传失败 HTTP ${response.status}`);
+  let directError = null;
+  for (const targetEndpoint of directCandidates) {
+    try {
+      setSendingStage("正在通过浏览器直传图片...");
+      const uploadForm = buildOssUploadForm(config, objectKey, uploadFile, uploadFileName);
+      const response = await fetchWithTimeout(targetEndpoint, {
+        method: "POST",
+        body: uploadForm
+      }, Math.min(IMAGE_UPLOAD_TIMEOUT_MS, 20000), "image upload");
+      const text = await response.text();
+      log("oss upload response", { endpoint: targetEndpoint, status: response.status, response: text.slice(0, 600) });
+      if (!response.ok) throw new Error(`OSS 上传失败 HTTP ${response.status}`);
 
-    const uploadedUrl = extractUploadedFileUrl(parsePayload(text)) ||
-      extractUploadedFileUrl(config, objectKey) ||
-      joinUrl(endpoint, objectKey);
-    if (!uploadedUrl) throw new Error("OSS 上传完成，但未生成图片地址");
-    return uploadedUrl;
-  } catch (error) {
-    log("browser oss upload failed", { error: error.message, proxyError: proxyError?.message, objectKey });
-    throw new Error(formatImageUploadFailure(proxyError, error));
+      const uploadedUrl = extractUploadedFileUrl(parsePayload(text)) ||
+        extractUploadedFileUrl(config, objectKey) ||
+        joinUrl(targetEndpoint, objectKey);
+      if (!uploadedUrl) throw new Error("OSS 上传完成，但未生成图片地址");
+      return uploadedUrl;
+    } catch (error) {
+      directError = error;
+      log("browser oss upload failed", { endpoint: targetEndpoint, error: error.message, proxyError: proxyError?.message, objectKey });
+    }
   }
+  throw new Error(formatImageUploadFailure(proxyError, directError));
 }
 
 function isImageUploadTimeout(error) {
@@ -8452,10 +9563,32 @@ async function sendRedPack(template, money) {
   });
 }
 
+function dataUrlToFile(dataUrl, fileName = "screenshot.png") {
+  const parts = String(dataUrl || "").split(",");
+  const mimeMatch = parts[0]?.match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const bin = atob(parts[1] || "");
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new File([bytes], fileName, { type: mime });
+}
+
 async function captureScreenshot() {
   if (!ensureActiveContactForTool()) return;
+  if (window.YouChatDesktop?.captureScreen) {
+    try {
+      const result = await window.YouChatDesktop.captureScreen();
+      if (!result?.dataUrl) return;
+      const file = dataUrlToFile(result.dataUrl, `screenshot-${Date.now()}.png`);
+      insertInlineImagesAtCursor([file]);
+      toast("区域截图已加入输入框，按发送即可发送。");
+    } catch (error) {
+      toast(`桌面截图失败：${error.message}`, true);
+    }
+    return;
+  }
   if (!navigator.mediaDevices?.getDisplayMedia) {
-    toast("当前浏览器不支持屏幕截图捕获，请用选择图片发送。", true);
+    toast("当前局域网 HTTP 浏览器受安全策略限制无法直接截屏，可按 Win+Shift+S 截图后在输入框按 Ctrl+V 粘贴（或使用桌面端 Alt+A）。");
     return;
   }
 
@@ -8464,9 +9597,10 @@ async function captureScreenshot() {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
     const blob = await captureFrameFromStream(stream);
     const file = new File([blob], `screenshot-${Date.now()}.png`, { type: "image/png" });
-    await sendImageFile(file);
+    insertInlineImagesAtCursor([file]);
+    toast("屏幕截图已加入输入框。");
   } catch (error) {
-    toast(`截图发送失败：${error.message}`, true);
+    toast(`截图捕获失败：${error.message}`, true);
   } finally {
     if (stream) stream.getTracks().forEach((track) => track.stop());
   }
@@ -8494,27 +9628,65 @@ function captureFrameFromStream(stream) {
   });
 }
 
-function showSaveSkillModal() {
-  const sourceText = getComposerSkillSourceText();
-  const draftImageCount = state.draftImages.length;
+function showSaveSkillModal(existingSkill = null, prefill = null) {
+  const editing = existingSkill && typeof existingSkill === "object" && existingSkill.id ? existingSkill : null;
+  const sourceText = editing
+    ? null
+    : (prefill && typeof prefill === "object"
+        ? {
+            prompt: String(prefill.prompt || "").trim(),
+            reply: String(prefill.reply || "").trim()
+          }
+        : getComposerSkillSourceText());
+  const draftImageCount = editing ? 0 : state.draftImages.length;
+  const currentPlatform = editing
+    ? (getSkillPlatformKeys(editing)[0] || "")
+    : (window.YouChatKnowledge?.detectPlatformFromText?.(sourceText?.prompt || "") || "");
+  const titleVal = editing
+    ? String(editing.title || "")
+    : `手动沉淀：${(extractLearningKeywords(sourceText?.prompt || "")[0] || "常用话术").slice(0, 18)}`;
+  const keywordsVal = editing
+    ? (editing.keywords || []).join(" ")
+    : extractLearningKeywords(sourceText?.prompt || "").join(" ");
+  const contentVal = editing
+    ? String(getSkillText(editing) || editing.fallback || "")
+    : String(sourceText?.reply || "");
+  const autoChecked = Boolean(editing?.allowAutoReply);
+  const platformOptions = [
+    `<option value="">通用 / 不限平台</option>`,
+    ...SKILL_PLATFORM_DEFS.map((p) => `<option value="${escapeAttr(p.key)}" ${p.key === currentPlatform ? "selected" : ""}>${escapeHtml(p.label)}</option>`)
+  ].join("");
   openToolModal({
     type: "save-skill",
-    title: "保存 技能回复",
-    confirmText: "保存",
+    editingSkillId: editing ? String(editing.id) : "",
+    title: editing ? "编辑话术模板" : "沉淀到话术库",
+    confirmText: editing ? "保存修改" : "保存话术",
     body: `
       <label class="modal-field">
+        <span>话术标题</span>
+        <input id="saveSkillTitle" value="${escapeAttr(titleVal)}" placeholder="例如：京东确认收货返现说明" />
+      </label>
+      <label class="modal-field">
+        <span>所属平台</span>
+        <select id="saveSkillPlatform">${platformOptions}</select>
+      </label>
+      <label class="modal-field">
         <span>触发关键词</span>
-        <input id="saveSkillKeywords" value="${escapeAttr(extractLearningKeywords(sourceText.prompt).join(" "))}" placeholder="多个关键词用空格分隔" />
+        <input id="saveSkillKeywords" value="${escapeAttr(keywordsVal)}" placeholder="多个关键词用空格分隔" />
       </label>
       <label class="modal-field">
         <span>回复内容</span>
-        <textarea id="saveSkillContent" rows="6" placeholder="请输入要沉淀的回复话术">${escapeHtml(sourceText.reply)}</textarea>
+        <textarea id="saveSkillContent" rows="6" placeholder="请输入要保存的话术正文">${escapeHtml(contentVal)}</textarea>
       </label>
-      <p class="modal-hint">保存后会进入 技能回复库，后续 AI/技能推荐会自动使用。${draftImageCount ? `当前草稿里的 ${draftImageCount} 张图片也会上传并保存到这条技能。` : ""}</p>
+      <label class="check-inline">
+        <input id="saveSkillAutoReply" type="checkbox" ${autoChecked ? "checked" : ""} />
+        <span>高置信匹配时允许自动回复</span>
+      </label>
+      <p class="modal-hint">保存后会同步写入话术库，后续 AI 副驾与话术匹配都会优先参考。${draftImageCount ? `当前草稿里的 ${draftImageCount} 张图片也会一并上传保存。` : ""}</p>
     `,
     onConfirm: saveSkillFromModal
   });
-  window.setTimeout(() => $("saveSkillContent")?.focus(), 0);
+  window.setTimeout(() => $(editing ? "saveSkillContent" : "saveSkillKeywords")?.focus(), 0);
 }
 
 function getComposerSkillSourceText() {
@@ -8528,8 +9700,11 @@ function getComposerSkillSourceText() {
 }
 
 async function saveSkillFromModal() {
+  const title = $("saveSkillTitle")?.value.trim() || "";
+  const platformKey = $("saveSkillPlatform")?.value.trim() || "";
   const keywords = String($("saveSkillKeywords")?.value || "").split(/\s+/).map((item) => item.trim()).filter(Boolean);
   const content = $("saveSkillContent")?.value.trim();
+  const allowAutoReply = Boolean($("saveSkillAutoReply")?.checked);
   if (!keywords.length) {
     toast("请输入触发关键词。", true);
     return false;
@@ -8539,17 +9714,24 @@ async function saveSkillFromModal() {
     return false;
   }
 
+  const editingId = String(state.activeModal?.editingSkillId || "");
+  const existing = editingId ? state.replySkills.find((item) => String(item.id) === editingId) : null;
+
   try {
-    const imageSteps = await uploadDraftImagesForSkill();
+    const imageSteps = editingId ? (existing ? getSkillImageSteps(existing) : []) : await uploadDraftImagesForSkill();
     const skill = {
-      title: `手动沉淀：${keywords[0].slice(0, 18)}`,
-      source: "manual",
-      enabled: true,
-      allowAutoReply: false,
-      noReply: false,
-      priority: 60,
+      ...(existing || {}),
+      ...(editingId ? { id: editingId } : {}),
+      title: title || `手动沉淀：${keywords[0].slice(0, 18)}`,
+      platformKey,
+      platformKeys: platformKey ? [platformKey] : [],
+      source: existing?.source || "manual",
+      enabled: existing ? existing.enabled !== false : true,
+      allowAutoReply,
+      noReply: Boolean(existing?.noReply),
+      priority: existing?.priority ?? 60,
       keywords,
-      samples: keywords,
+      samples: existing?.samples?.length ? existing.samples : keywords,
       replySteps: [
         { type: "text", content },
         ...imageSteps
@@ -8564,12 +9746,15 @@ async function saveSkillFromModal() {
     const payload = await response.json();
     if (!response.ok) throw new Error(getMessage(payload) || `HTTP ${response.status}`);
     if (Array.isArray(payload.skills)) state.replySkills = payload.skills;
+    else await loadReplySkills();
     closeToolModal();
     if (state.activeTool === "skill") renderToolContent();
-    toast(imageSteps.length ? `已保存到 技能回复库，并写入 ${imageSteps.length} 张图片。` : "已保存到 技能回复库。");
+    toast(editingId
+      ? "话术模板已更新。"
+      : imageSteps.length ? `已保存到话术库，并写入 ${imageSteps.length} 张图片。` : "已保存到话术库。");
     return true;
   } catch (error) {
-    toast(`保存 skill 失败：${error.message}`, true);
+    toast(`保存话术失败：${error.message}`, true);
     return false;
   }
 }
@@ -8675,7 +9860,7 @@ function renderUserTypeModalBody({ options = [], currentName = "", currentKey = 
         <span><i>*</i> 选择修改类型</span>
         <div class="user-type-search-wrap">
           <input id="userTypeSearch" type="search" autocomplete="off" placeholder="输入名称快速筛选" />
-          <i class="native-icon bfi-search" aria-hidden="true"></i>
+          ${uiIcon("search")}
         </div>
       </label>
       <div class="user-type-options" role="radiogroup" aria-label="会员类型">
@@ -8876,7 +10061,7 @@ function renderTagEditor(tags = [], placeholder = "输入后按回车添加标�
         <span class="user-tag-chip" data-user-tag="${escapeAttr(tag)}">
           <span>${escapeHtml(tag)}</span>
           <button type="button" data-user-tag-remove="${escapeAttr(tag)}" title="删除标签" aria-label="删除${escapeAttr(tag)}">
-            <i class="native-icon bfi-close" aria-hidden="true"></i>
+            ${uiIcon("close")}
           </button>
         </span>
       `).join("")}
@@ -8907,7 +10092,7 @@ function addTagEditorValue(value) {
   chip.innerHTML = `
     <span>${escapeHtml(tag)}</span>
     <button type="button" data-user-tag-remove="${escapeAttr(tag)}" title="删除标签" aria-label="删除${escapeAttr(tag)}">
-      <i class="native-icon bfi-close" aria-hidden="true"></i>
+      ${uiIcon("close")}
     </button>
   `;
   editor.insertBefore(chip, input);
@@ -9125,11 +10310,32 @@ function renderActiveModalBody() {
     el.toolModalBody.innerHTML = renderClientOptionsModal();
   } else if (modal.type === "database") {
     el.toolModalBody.innerHTML = renderDatabaseModal();
+    el.toolModalConfirm?.classList.toggle("is-hidden", state.databaseModalTab !== "delete");
+  } else if (modal.type === "session-devices") {
+    el.toolModalBody.innerHTML = renderSessionDevicesModal();
   }
 }
 
 function handleToolModalBodyClick(event) {
   if (handlePreviewClickTarget(event)) return;
+
+  const dbTabBtn = event.target.closest("[data-db-tab]");
+  if (dbTabBtn && state.activeModal?.type === "database") {
+    state.databaseModalTab = dbTabBtn.dataset.dbTab === "delete" ? "delete" : "repair";
+    renderActiveModalBody();
+    updateDatabaseDeleteConfirmState();
+    return;
+  }
+
+  const testSoundBtn = event.target.closest('[data-action="preview-msg-sound"]');
+  if (testSoundBtn) {
+    window.YouChatDesktopBridge?.playMessageSound({
+      isRedPoint: true,
+      redSoundEnabled: true,
+      plainSoundEnabled: true
+    });
+    return;
+  }
 
   const tagRemove = event.target.closest("[data-user-tag-remove]");
   if (tagRemove) {
@@ -9153,6 +10359,15 @@ function handleToolModalBodyClick(event) {
     runGlobalSearch(1);
   } else if (action === "global-reset") {
     resetGlobalSearchFilters();
+  } else if (action === "global-open-contact") {
+    const contactId = target.dataset.contactId || "";
+    const userName = target.dataset.userName || "";
+    if (contactId) {
+      closeToolModal();
+      ensureAndSelectContactById(contactId, { nickName: userName, userName }).catch((error) => {
+        toast(`打开会话失败：${error.message}`, true);
+      });
+    }
   } else if (action === "global-prev") {
     runGlobalSearch(Math.max(1, state.globalSearch.page - 1));
   } else if (action === "global-next") {
@@ -9167,10 +10382,43 @@ function handleToolModalBodyClick(event) {
     if (hasNextNoticePage()) loadClientNotices(state.clientNotice.page + 1);
   } else if (action === "notice-consume") {
     consumeClientNotice(target.dataset.noticeId || "");
+  } else if (action === "notice-consume-all") {
+    consumeAllClientNotices();
   } else if (action === "database-health") {
     loadDatabaseRepairStatus({ silent: false });
   } else if (action === "database-repair") {
     repairDatabaseFromModal();
+  } else if (action === "clear-operator-token") {
+    clearOperatorBridgeTokenFromModal();
+  } else if (action === "alimama-check-all") {
+    triggerAlimamaModalAction({ action: "check_all" });
+  } else if (action === "alimama-check-docker") {
+    triggerAlimamaModalAction({ action: "check_docker" });
+  } else if (action === "alimama-sync-win") {
+    triggerAlimamaModalAction({ action: "sync_from_win" });
+  } else if (action === "alimama-check-one") {
+    triggerAlimamaModalAction({ action: "check", accountId: target.dataset.accountId || "" });
+  } else if (action === "alimama-open-login") {
+    triggerAlimamaModalAction({ action: "open_login", accountId: target.dataset.accountId || "" });
+  } else if (action === "alimama-open-console") {
+    window.open("/alimama-helper.html", "_blank", "noopener");
+  } else if (action === "alimama-cert-copy") {
+    copyWorkbenchAlimamaCertResult(state.lastAlimamaCertResult);
+  } else if (action === "alimama-cert-download") {
+    downloadWorkbenchAlimamaCertResult(state.lastAlimamaCertResult);
+  } else if (action === "alimama-guard-sample") {
+    triggerTaobaoBindGuardAction("/local/alimama/guard/sample-prefixes", "已完成近期淘宝/抖音单号前缀采样");
+  } else if (action === "alimama-guard-scan") {
+    triggerTaobaoBindGuardAction("/local/alimama/guard/scan", "已完成近期会话绑定失败信号巡检");
+  } else if (action === "alimama-guard-clear-cooldown") {
+    triggerTaobaoBindGuardAction("/local/alimama/guard/clear-cooldown", "已清空 1 小时防刷屏冷却，可立即重测");
+  } else if (action === "alimama-guard-retry") {
+    triggerTaobaoBindGuardRetry({
+      contactId: target.dataset.contactId || "",
+      contactName: target.dataset.contactName || "",
+      orderNo: target.dataset.orderNo || "",
+      imageOnly: target.dataset.imageOnly === "1"
+    });
   }
 }
 
@@ -9183,7 +10431,10 @@ function handleToolModalBodyInput(event) {
 }
 
 function handleToolModalBodyChange(event) {
-  if (state.activeModal?.type === "client-notice" && event.target.matches("#clientNoticeWarnType")) {
+  if (state.activeModal?.type === "client-notice" && event.target.matches("#clientNoticeUnreadOnly")) {
+    state.clientNotice.unreadOnly = Boolean(event.target.checked);
+    renderActiveModalBody();
+  } else if (state.activeModal?.type === "client-notice" && event.target.matches("#clientNoticeWarnType")) {
     syncClientNoticeFields();
     loadClientNoticeEvents();
   } else if (state.activeModal?.type === "database" && event.target.matches("#databaseDeleteStart, #databaseDeleteEnd, #databaseDeleteConfirm")) {
@@ -9241,30 +10492,11 @@ async function sendSuggestionSteps(suggestion) {
 }
 
 function getSuggestionStepsForSend(suggestion) {
-  const baseSteps = getSuggestionSteps(suggestion);
-  if (!suggestion?.skillId && suggestion?.type !== "skill") return baseSteps;
-  const seedRoot = `${suggestion?.skillId || "skill"}:${Date.now()}:${Math.random()}`;
-  return baseSteps.map((step, index) => {
-    if (step.type === "image") return { ...step };
-    return {
-      ...step,
-      content: rewriteSkillSendText(step.content || "", `${seedRoot}:${index}`)
-    };
-  });
+  return getSuggestionSteps(suggestion).map((step) => ({ ...step }));
 }
 
-function rewriteSkillSendText(text, seed = "") {
-  let next = String(text || "").trim();
-  if (!next) return "";
-  const replacements = [
-    { pattern: /返利/g, variants: ["反L", "饭力", "返点", "回馈"] },
-    { pattern: /返佣/g, variants: ["反Y", "返点", "回馈"] },
-    { pattern: /红包/g, variants: ["红宝", "鸿包", "红补", "优惠包"] }
-  ];
-  replacements.forEach((item, index) => {
-    next = next.replace(item.pattern, () => pickSkillVariant(item.variants, `${seed}:${index}`));
-  });
-  return applySkillToneVariant(next, seed);
+function rewriteSkillSendText(text) {
+  return String(text || "").trim();
 }
 
 function pickSkillVariant(list, seed = "") {
@@ -9340,63 +10572,104 @@ async function generateAiWithRelay() {
   await requestAiRelaySuggestions({ silent: false, source: "manual" });
 }
 
+function getLearnedSkillPromptContext() {
+  const currentMatch = buildSkillSuggestion();
+  const ranked = [...state.replySkills]
+    .filter((skill) => skill.enabled !== false && !skill.noReply)
+    .sort((a, b) => buildSkillGroupScore(b, currentMatch) - buildSkillGroupScore(a, currentMatch))
+    .slice(0, 6);
+  if (!ranked.length) return "";
+  return ranked.map((skill) => {
+    const overrides = Array.isArray(skill.manualOverrides) ? skill.manualOverrides.slice(0, 2) : [];
+    const learnedText = overrides
+      .map((item) => String(item.reply || "").trim())
+      .filter(Boolean)
+      .join(" / ");
+    return `- ${skill.title}: ${learnedText || getSkillText(skill).slice(0, 160)}`;
+  }).join("\n");
+}
+
+function getMatchedKnowledgeForCopilot() {
+  const latest = getLatestSkillTriggerMessage();
+  if (!latest || !window.YouChatKnowledge?.matchKnowledgeEntries) return [];
+  const contextText = getSkillMatchText(latest);
+  const meta = collectSkillContextMeta(latest, contextText);
+  return window.YouChatKnowledge.matchKnowledgeEntries(state.replySkills, {
+    messageText: String(latest?.content || contextText || ""),
+    historyText: contextText,
+    platformKey: meta.platformKey || window.YouChatKnowledge.detectPlatformFromText(contextText) || "",
+    intentKey: meta.intentKey || window.YouChatKnowledge.detectIntentFromText(contextText) || "",
+    isSystemNotice: Boolean(latest?.isSystemNotice || latest?.direction === "system")
+  }, { limit: 3, minConfidence: 0.48 });
+}
+
 async function requestAiRelaySuggestions(options = {}) {
   const silent = Boolean(options.silent);
   if (!state.aiEnabled) {
-    if (!silent) toast("AI 推荐已关闭，请在右上角 AI 设置中启用。", true);
+    if (!silent) toast("AI 副驾已关闭，请在右上角 AI 设置中启用。", true);
     return;
   }
 
   if (!hasUsableAiKey()) {
     if (!silent) {
       showAiSettings();
-      toast("请先填写 AI API 密钥。", true);
+      toast("请先配置 AI 服务或填写 API 密钥。", true);
     }
     return;
   }
+  if (options.expectedKey && !isCurrentAutoSuggestionKey(options.expectedKey)) return;
 
-  const context = buildAiConversationContext();
-  if (!context) {
-    if (!silent) toast("当前没有可用于生成推荐的真实聊天上下文。", true);
+  const matchedKnowledge = getMatchedKnowledgeForCopilot();
+  const copilot = window.YouChatAICopilot;
+  const focusText = String(options.focusText || "").trim();
+  const baseRichContext = copilot
+    ? copilot.buildRichContext({
+        contact: state.activeContact || {},
+        contactInfo: getActiveContactInfo(state.activeContact) || {},
+        messages: state.messages,
+        orders: state.orders,
+        accountDetails: state.accountDetails,
+        withdrawSignal: getWithdrawRiskSignalText(state.withdrawRisk.signal),
+        matchedKnowledge,
+        learnedPatterns: getLearnedSkillPromptContext(),
+        faqs: state.faqs,
+        knowledgeApi: window.YouChatKnowledge
+      })
+    : buildAiConversationContext();
+  const richContext = focusText
+    ? [baseRichContext, `【本次重点针对的客户消息】\n${focusText}`].filter(Boolean).join("\n\n")
+    : baseRichContext;
+
+  if (!richContext) {
+    if (!silent) toast("当前没有可用于生成推荐的聊天上下文。", true);
     return;
   }
 
   const skillSuggestion = buildSkillSuggestion();
+  const tone = options.toneIndex !== undefined ? getSuggestionTone(options.toneIndex) : null;
+  const systemPrompt = copilot
+    ? copilot.buildSystemPrompt(tone, { onlineServiceUrl: ONLINE_SERVICE_URL })
+    : "你是客服副驾，请生成 2 到 3 条中文回复候选，返回 JSON。";
 
   state.aiGenerating = true;
   updateAiButtonState();
 
   try {
     const payload = {
-      ...getAiRelayBasePayload(),
+      ...getAiRelayBasePayload(tone ? Math.min(0.95, Number(state.aiTemperature || 0.35) + 0.15) : state.aiTemperature),
       messages: [
-        {
-          role: "system",
-          content: [
-            "你是客服辅助回复助手，只根据给定的真实聊天上下文给客服生成 1 到 3 条可直接发送的中文候选回复。",
-            "优先参考给定的本地 skill 知识库和快捷回复；只有无法命中时才自行组织安抚话术。",
-            "不要编造订单、返利、余额、用户编号或后台状态。",
-            "如果上下文不足以判断事实，明确建议客服继续核实，不要假装已经查询到。",
-            `真的无法解决时，可以引导客户发送“客服”或打开在线客服链接：${ONLINE_SERVICE_URL}。`,
-            "每条回复要短、自然、有安抚感，不要输出分析过程。",
-            "请优先返回 JSON 数组字符串，例如 [\"候选1\",\"候选2\",\"候选3\"]；如果不能返回 JSON，就用 1. 2. 3. 分行输出。"
-          ].join("\n")
-        },
-        {
-          role: "user",
-          content: buildAiConversationContextWithReferences(context, skillSuggestion)
-        }
+        { role: "system", content: systemPrompt },
+        { role: "user", content: richContext }
       ]
     };
 
     const started = Date.now();
-    const response = await fetch("/ai/chat/completions", {
+    const response = await fetchWithTimeout("/ai/chat/completions", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    });
+    }, 45000, "AI 副驾");
+    const fallbackModel = response.headers.get("X-YouChat-AI-Fallback-Model") || "";
     const text = await response.text();
     const parsed = parsePayload(text);
 
@@ -9405,27 +10678,63 @@ async function requestAiRelaySuggestions(options = {}) {
       ms: Date.now() - started,
       baseUrl: state.aiBaseUrl,
       model: state.aiModel,
+      fallbackModel,
       response: summarize(maskAiPayload(parsed))
     });
 
     if (!response.ok) {
-      throw new Error(getMessage(parsed) || `HTTP ${response.status}`);
+      throw new Error(formatAiErrorMessage(parsed, response.status));
+    }
+    if (options.expectedKey && !isCurrentAutoSuggestionKey(options.expectedKey)) return;
+
+    const result = copilot
+      ? copilot.parseCopilotResponse(parsed, matchedKnowledge)
+      : { intent: "", needReply: true, options: extractAiReplies(parsed).map((r) => ({ type: "ai", title: "AI 建议", content: r, steps: [{ type: "text", content: r }] })) };
+
+    if (result.needReply !== false && !result.options.some((opt) => opt.type === "ai")) {
+      const legacyReplies = extractAiReplies(parsed).map((r, idx) => ({
+        type: "ai",
+        style: idx === 0 ? "直达" : idx === 1 ? "安抚" : "引导",
+        title: `AI 建议 ${idx + 1}`,
+        content: r,
+        steps: [{ type: "text", content: r }]
+      }));
+      if (legacyReplies.length) {
+        const skillOptions = result.options.filter((opt) => opt.type !== "ai");
+        result.options = [...legacyReplies, ...skillOptions].slice(0, 4);
+      }
     }
 
-    const suggestions = extractAiReplies(parsed);
-    if (!suggestions.length) throw new Error("AI 中转接口未返回推荐内容");
-    const fallbackSuggestions = suggestions.length >= 2 ? suggestions : buildLocalSuggestionVariants(suggestions[0]);
-    appendAiSuggestions(fallbackSuggestions.map((reply, index) => ({
-      type: "ai",
-      title: index === 0 ? "AI 推荐" : `AI 推荐 ${index + 1}`,
-      content: reply,
-      steps: [{ type: "text", content: reply }]
-    })).slice(0, 3), { silent });
+    state.aiIntentLabel = result.intent || "";
+
+    if (!result.needReply && !result.options.length) {
+      appendAiSuggestions([{
+        type: "skill",
+        noReply: true,
+        title: "AI 判断无需回复",
+        reason: "系统状态或已完结对话，建议不主动打扰客户"
+      }], { silent: true });
+      return;
+    }
+
+    if (!result.options.length) {
+      if (skillSuggestion && !skillSuggestion.noReply) {
+        appendAiSuggestions([skillSuggestion], { silent });
+        return;
+      }
+      throw new Error("AI 接口未返回推荐话术");
+    }
+
+    appendAiSuggestions(result.options, { silent });
   } catch (error) {
+    const errMsg = formatAiErrorMessage(error) || String(error?.message || "请求失败");
+    if (skillSuggestion && (!options.expectedKey || isCurrentAutoSuggestionKey(options.expectedKey))) {
+      appendAiSuggestions([skillSuggestion], { silent: true });
+    }
     if (silent) {
-      log("auto ai suggestion failed", { error: error.message, source: options.source || "" });
+      log("auto ai suggestion failed", { error: errMsg, source: options.source || "" });
     } else {
-      toast(`AI 推荐失败：${error.message}`, true);
+      toast(`AI 副驾生成失败：${errMsg}`, true);
     }
   } finally {
     state.aiGenerating = false;
@@ -9458,7 +10767,7 @@ function getSuggestionTone(index = state.aiSuggestionToneIndex) {
 async function requestAiChatReplies({ systemLines, userContent, temperature, signal } = {}) {
   if (!state.aiEnabled) throw new Error("AI 推荐已关闭，请在右上角 AI 设置中启用。");
   if (!hasUsableAiKey()) throw new Error("请先填写 AI API 密钥。");
-  const response = await fetch("/ai/chat/completions", {
+  const response = await fetchWithTimeout("/ai/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -9478,68 +10787,19 @@ async function requestAiChatReplies({ systemLines, userContent, temperature, sig
       ]
     }),
     signal
-  });
+  }, 45000, "AI 生成");
   const text = await response.text();
   const parsed = parsePayload(text);
-  if (!response.ok) throw new Error(getMessage(parsed) || `HTTP ${response.status}`);
+  if (!response.ok) throw new Error(formatAiErrorMessage(parsed, response.status));
   return extractAiReplies(parsed);
 }
 
 async function refreshAiSuggestion() {
-  if (!state.aiSuggestion) {
-    await requestAiRelaySuggestions({ silent: false, source: "refresh-empty", toneIndex: ++state.aiSuggestionToneIndex });
-    return;
-  }
-  const baseSuggestion = state.aiSuggestion;
-  const text = getSuggestionTextForComposer(baseSuggestion) || formatSuggestionText(baseSuggestion);
   const toneIndex = ++state.aiSuggestionToneIndex;
   const tone = getSuggestionTone(toneIndex);
-  const context = buildAiConversationContext();
-  if (!context && !text) {
-    toast("当前没有可换写的推荐内容。", true);
-    return;
-  }
-
-  state.aiGenerating = true;
-  updateAiButtonState();
-  try {
-    const replies = await requestAiChatReplies({
-      temperature: Math.min(1.1, Number(state.aiTemperature || 0.35) + 0.25),
-      systemLines: [
-        "你是客服推荐话术改写助手。基于真实上下文和原推荐，换一种语气与说法，输出 1 到 3 条可直接发送的中文候选。",
-        "不要编造订单、返利、余额、用户编号或后台状态。",
-        "不要重复原文句式；保留原本事实和处理动作。",
-        `本轮语气：${tone.name}。${tone.instruction}`,
-        "每条候选要短、自然、有人工客服感，不要输出分析过程。"
-      ],
-      userContent: [
-        "真实上下文：",
-        context || "-",
-        "",
-        "原推荐：",
-        text || "-",
-        baseSuggestion.keepDraftImages ? "客服输入框内还有草稿图片，请保留图片发送意图，只改写文字。" : "",
-        "",
-        "请换一种说法，返回 1 到 3 条候选。"
-      ].filter(Boolean).join("\n")
-    });
-    const filtered = replies.filter((item) => normalizeForMatch(item) !== normalizeForMatch(text));
-    const variants = filtered.length >= 2 ? filtered : buildLocalSuggestionVariants(filtered[0] || text);
-    appendAiSuggestions(variants.map((reply, index) => ({
-      type: baseSuggestion.type === "optimize" ? "optimize" : "ai",
-      title: `${tone.name}${index ? ` ${index + 1}` : ""}`,
-      label: tone.name,
-      skillId: baseSuggestion.skillId || "",
-      content: reply,
-      steps: [{ type: "text", content: reply }],
-      keepDraftImages: Boolean(baseSuggestion.keepDraftImages)
-    })).slice(0, 3), { silent: true });
-    toast(`已换成「${tone.name}」说法。`);
-  } catch (error) {
-    toast(`换一换失败：${error.message}`, true);
-  } finally {
-    state.aiGenerating = false;
-    updateAiButtonState();
+  await requestAiRelaySuggestions({ silent: false, source: "refresh", toneIndex });
+  if (state.aiSuggestions?.length) {
+    toast(`已切换「${tone.name}」风格重新生成。`);
   }
 }
 
@@ -9566,9 +10826,10 @@ async function generateAutoAiSuggestion(expectedKey, options = {}) {
 
   state.aiAutoSuggestInFlightKey = key;
   try {
-    const skillSuggestion = await maybeBuildSkillSuggestion({ autoReply: true });
-    if (!skillSuggestion) {
-      await requestAiRelaySuggestions({ silent: true, source: options.source || "auto" });
+    const skillSuggestion = await maybeBuildSkillSuggestion({ autoReply: true, expectedKey: key });
+    if (!isCurrentAutoSuggestionKey(key)) return;
+    if (!skillSuggestion || (!skillSuggestion.noReply && Number(skillSuggestion.confidence || 0) < 0.72)) {
+      await requestAiRelaySuggestions({ silent: true, source: options.source || "auto", expectedKey: key });
     }
     state.lastAutoAiSuggestionKey = key;
   } finally {
@@ -9625,7 +10886,7 @@ function buildAiConversationContext() {
     "最近聊天记录：",
     rows.join("\n"),
     "",
-    "可参考的 skill：",
+    "可参考的话术：",
     getSkillPromptContext(),
     "",
     "可参考的快捷回复：",
@@ -9694,7 +10955,17 @@ function requestDraftOptimizeFromComposer() {
 
 async function optimizeDraftReply(options = {}) {
   const draftText = getReplyTextContent().trim();
-  if (!draftText || draftText.length < 4 || !state.aiEnabled || !hasUsableAiKey()) return;
+  if (draftText.length < 4) {
+    if (options.manual) toast("请先在输入框输入至少 4 个字再润色文案。", true);
+    return;
+  }
+  if (!state.aiEnabled || !hasUsableAiKey()) {
+    if (options.manual) {
+      showAiSettings();
+      toast("请先启用 AI 副驾并配置 API 密钥。", true);
+    }
+    return;
+  }
   const latest = getLatestActionableInboundMessage();
   const key = [
     getContactId(state.activeContact),
@@ -9727,17 +10998,15 @@ async function optimizeDraftReply(options = {}) {
   updateAiButtonState();
 
   try {
+    const copilot = window.YouChatAICopilot;
     const payload = {
       ...getAiRelayBasePayload(Math.min(0.6, Number(state.aiTemperature || 0.35) + 0.1)),
       messages: [
         {
           role: "system",
-          content: [
-            "你是客服输入优化助手。只优化客服已经输入的文字，不处理图片，不新增未确认的订单/返利/后台事实。",
-            "输出 1 到 3 条可直接发送的中文候选，语气贴心、耐心、安抚、让普通人容易听懂；不要情绪过激，不要责备客户，不要输出分析过程。",
-            "如果原文里有生硬、催促、责怪、容易误解的表达，要改成更温和但不拖泥带水的说法。",
-            "如原文已经合适，也给出轻微润色版本。"
-          ].join("\n")
+          content: copilot
+            ? copilot.buildPolishSystemPrompt()
+            : "你是客服输入润色助手，返回 2 条润色后的中文回复候选。"
         },
         {
           role: "user",
@@ -9746,28 +11015,32 @@ async function optimizeDraftReply(options = {}) {
       ]
     };
 
-    const response = await fetch("/ai/chat/completions", {
+    const response = await fetchWithTimeout("/ai/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal: state.aiOptimizeAbort.signal
-    });
+    }, 45000, "文案润色");
     const text = await response.text();
     const parsed = parsePayload(text);
-    if (!response.ok) throw new Error(getMessage(parsed) || `HTTP ${response.status}`);
-    const suggestions = extractAiReplies(parsed).filter((item) => normalizeForMatch(item) !== normalizeForMatch(draftText));
-    if (!suggestions.length) return;
-    const fallbackSuggestions = suggestions.length >= 2
-      ? suggestions
-      : buildLocalSuggestionVariants(suggestions[0]).filter((item) => normalizeForMatch(item) !== normalizeForMatch(draftText));
-    appendAiSuggestions(fallbackSuggestions.map((reply, index) => ({
-      type: "optimize",
-      title: "文字优化",
-      label: index === 0 ? "贴心优化" : `贴心优化 ${index + 1}`,
-      content: reply,
-      steps: [{ type: "text", content: reply }],
-      keepDraftImages: true
-    })).slice(0, 3), { silent: !options.manual });
+    if (!response.ok) throw new Error(formatAiErrorMessage(parsed, response.status));
+    const result = copilot
+      ? copilot.parseCopilotResponse(parsed, [])
+      : { intent: "文案润色", options: extractAiReplies(parsed).map((r) => ({ type: "optimize", style: "贴心润色", title: "文案润色", content: r, steps: [{ type: "text", content: r }] })) };
+    const cleanOptions = (result.options || [])
+      .filter((opt) => normalizeForMatch(opt.content) !== normalizeForMatch(draftText))
+      .map((opt) => ({
+        ...opt,
+        type: "optimize",
+        title: opt.style || "文案润色",
+        keepDraftImages: true
+      }));
+    if (!cleanOptions.length) {
+      if (options.manual) toast("当前草稿已经很自然，无需额外改动。");
+      return;
+    }
+    state.aiIntentLabel = result.intent || "文案润色";
+    appendAiSuggestions(cleanOptions, { silent: !options.manual });
     if (options.manual) toast("已生成优化文案，可选择采用或发送。");
   } catch (error) {
     if (error.name !== "AbortError") log("draft optimize failed", { error: error.message });
@@ -9806,7 +11079,13 @@ function extractAiReplies(payload) {
   const direct = typeof data === "string" ? data : data?.content || data?.answer || data?.reply || "";
   const choices = Array.isArray(data?.choices) ? data.choices : Array.isArray(payload?.choices) ? payload.choices : [];
   const candidates = [
-    ...choices.map((choice) => choice?.message?.content || choice?.delta?.content || ""),
+    ...choices.map((choice) => {
+      const content = choice?.message?.content ?? choice?.delta?.content ?? "";
+      if (Array.isArray(content)) {
+        return content.map((b) => (typeof b === "string" ? b : b?.text || b?.content || "")).filter(Boolean).join("\n");
+      }
+      return content;
+    }),
     direct
   ].flatMap(splitAiReplyOptions)
     .map((item) => String(item || "").replace(/^建议回复[:：]?\s*/, "").trim())
@@ -9835,22 +11114,7 @@ function splitAiReplyOptions(value) {
 
 function buildLocalSuggestionVariants(reply) {
   const base = String(reply || "").trim();
-  if (!base) return [];
-  const variants = [base];
-  const normalized = base.replace(/\s+/g, " ");
-  if (normalized.length > 42) {
-    variants.push(normalized.slice(0, 42).replace(/[，。；、\s]+$/, "") + "，我这边先帮您看一下。");
-  }
-  if (!/(别着急|稍等|我这边|帮您|抱歉|理解)/.test(base)) {
-    variants.push(`亲，先别着急，${normalized}`);
-  }
-  [
-    "好的，我这边先帮您核实一下，稍等我一下。",
-    "亲，您先别着急，我这边看一下具体情况再回复您。"
-  ].forEach((item) => {
-    if (variants.length < 3 && normalizeForMatch(item) !== normalizeForMatch(base)) variants.push(item);
-  });
-  return [...new Set(variants)].slice(0, 3);
+  return base ? [base] : [];
 }
 
 async function loadReplySkills() {
@@ -9863,7 +11127,7 @@ async function loadReplySkills() {
     log("reply skills loaded", { count: state.replySkills.length });
   } catch (error) {
     state.replySkills = [];
-    toast(`技能回复库加载失败：${error.message}`, true);
+    toast(`话术库加载失败：${error.message}`, true);
   } finally {
     state.replySkillsLoading = false;
     if (state.activeTool === "skill") renderToolContent();
@@ -9878,7 +11142,7 @@ async function saveReplySkills() {
   });
   const payload = await response.json();
   if (!response.ok || payload.success === false) {
-    throw new Error(payload.message || "保存 技能回复库失败");
+    throw new Error(getMessage(payload) || "保存话术库失败");
   }
   state.replySkills = Array.isArray(payload.skills) ? payload.skills : state.replySkills;
 }
@@ -9895,6 +11159,22 @@ function applyCampaignSkillPayload(payload) {
     findings: Array.isArray(payload.findings) ? payload.findings : state.campaignSkill?.findings || []
   };
   renderCampaignToolBadge();
+  syncCampaignTabVisibility();
+}
+
+function syncCampaignTabVisibility() {
+  const globalOn = window.YouChatCampaignUI
+    ? window.YouChatCampaignUI.isGlobalEnabled(state.campaignSkill)
+    : Boolean(state.campaignSkill?.settings?.globalEnabled);
+  const tabBtn = document.querySelector('[data-tool-tab="campaign"]');
+  if (tabBtn) tabBtn.hidden = !globalOn;
+  if (el.campaignTopChip) el.campaignTopChip.classList.toggle("is-hidden", !globalOn);
+  if (el.clientCampaignMenuText) {
+    el.clientCampaignMenuText.textContent = globalOn ? "关闭大促巡检模式" : "开启大促巡检模式";
+  }
+  if (!globalOn && state.activeTool === "campaign") {
+    setToolTab("user");
+  }
 }
 
 function getCampaignPendingCount(data = state.campaignSkill) {
@@ -10001,21 +11281,31 @@ async function runCampaignSkillScan(scope = "current") {
 async function actOnCampaignFinding(key, action) {
   if (!key || state.campaignSkillSaving) return;
   const targetFinding = state.campaignSkill?.findings?.find((finding) => String(finding.key) === String(key)) || null;
+  let customMessage = "";
+  let includeGuideImage;
+  if (action === "send" && el.toolContent) {
+    const editor = el.toolContent.querySelector(`[data-campaign-message="${CSS.escape(String(key))}"]`);
+    if (editor) customMessage = String(editor.value || "").trim();
+    const guideCheckbox = el.toolContent.querySelector(`[data-campaign-guide="${CSS.escape(String(key))}"]`);
+    if (guideCheckbox) includeGuideImage = Boolean(guideCheckbox.checked);
+  }
   state.campaignSkillSaving = true;
   rerenderSkillPanelPreservingScroll();
   try {
-    if (action === "send" && targetFinding) {
-      await openCampaignFindingContact(targetFinding);
-    }
     const response = await fetch("/local/campaign-skill/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, action })
+      body: JSON.stringify({
+        key,
+        action,
+        ...(customMessage ? { customMessage } : {}),
+        ...(includeGuideImage !== undefined ? { includeGuideImage } : {})
+      })
     });
     const payload = await response.json();
     if (!response.ok || payload.success === false) throw new Error(getMessage(payload) || `HTTP ${response.status}`);
     applyCampaignSkillPayload(payload);
-    toast(action === "send" ? "巡检提醒与指南图已分开发送。" : "该候选已忽略。");
+    toast(action === "send" ? "巡检通知已按预览内容发送。" : "该候选已忽略。");
     if (action === "send" && String(getContactId(state.activeContact) || "") === String(targetFinding?.contactId || "")) {
       await loadMessages(1, "replace", { forceBottom: true });
       scheduleMessageListBottom({ force: true, watchImages: true });
@@ -10031,36 +11321,12 @@ async function actOnCampaignFinding(key, action) {
 async function openCampaignFindingContact(finding) {
   const contactId = String(finding?.contactId || "");
   if (!contactId) throw new Error("巡检结果缺少客户会话编号");
-  const sourceTab = ["current", "guestbook", "history"].includes(finding.listSource) ? finding.listSource : "";
-  let contact = state.contacts.find((item) => String(getContactId(item)) === contactId) || null;
-
-  if (!contact && sourceTab && sourceTab !== state.listTab) {
-    state.listTab = sourceTab;
-    state.contactListPage = 1;
-    state.contactListHasMore = false;
-    renderConversationTabs();
-    await loadContacts({ preserveScroll: false });
-    contact = state.contacts.find((item) => String(getContactId(item)) === contactId) || null;
-  }
-
-  if (!contact) {
-    const payload = await api("/Contact/GetContactInfo", { contactId });
-    const raw = unwrapPayloadData(payload);
-    contact = normalizeContact({
-      ...(raw && typeof raw === "object" ? raw : {}),
-      id: contactId,
-      contactId,
-      userName: finding.userName || raw?.userName || "",
-      nickName: finding.nickName || raw?.nickName || raw?.userRemark || "",
-      accountId: finding.accountId || raw?.accountId || raw?.accId || ""
-    }, 0);
-    state.contacts = mergeContacts([contact], state.contacts);
-    renderContacts();
-  }
-
-  await selectContactById(contactId);
-  focusContactCard(contactId, { preventScroll: false });
-  if (isMobileWorkbench()) setMobilePanel("chat");
+  await ensureAndSelectContactById(contactId, {
+    listSource: finding.listSource,
+    userName: finding.userName,
+    nickName: finding.nickName,
+    accountId: finding.accountId
+  });
 }
 
 function buildSkillSuggestion() {
@@ -10097,12 +11363,13 @@ function buildSkillSuggestion() {
 
   return {
     type: "skill",
-    title: `技能：${skill.title}`,
+    title: `话术：${skill.title}`,
     skillId: skill.id,
     allowAutoReply: skill.allowAutoReply !== false,
     content: replyProfile?.text || getSkillText(skill),
     steps: replyProfile?.steps || getSkillSteps(skill),
     score: match.score,
+    confidence: match.confidence || 0,
     contactUrl: skill.contactUrl || ONLINE_SERVICE_URL,
     promptKey: latest ? getMessageKey(latest, 0) : "",
     contextText,
@@ -10125,9 +11392,38 @@ function matchReplySkill() {
 }
 
 function matchReplySkillForMessage(latest, options = {}) {
-  const context = getSkillMatchText(latest);
-  const normalized = normalizeForMatch(context);
-  const contextMeta = collectSkillContextMeta(latest, context);
+  const contextText = getSkillMatchText(latest);
+  const contextMeta = collectSkillContextMeta(latest, contextText);
+  if (window.YouChatKnowledge?.matchKnowledgeEntries) {
+    const detectedPlatform = contextMeta.platformKey || window.YouChatKnowledge.detectPlatformFromText(contextText) || "";
+    const detectedIntent = contextMeta.intentKey || window.YouChatKnowledge.detectIntentFromText(contextText) || "";
+    const hits = window.YouChatKnowledge.matchKnowledgeEntries(state.replySkills, {
+      messageText: String(latest?.content || contextText || ""),
+      historyText: contextText,
+      platformKey: detectedPlatform,
+      intentKey: detectedIntent,
+      isSystemNotice: Boolean(latest?.isSystemNotice || latest?.direction === "system")
+    }, {
+      limit: options.limit || 3,
+      minConfidence: options.minConfidence ?? 0.48,
+      onlyNoReply: Boolean(options.onlyNoReply)
+    });
+    if (!hits.length) return null;
+    const top = hits[0];
+    return {
+      skill: top.entry,
+      score: top.score,
+      confidence: top.confidence,
+      platformKey: top.platformKey || detectedPlatform,
+      intentKey: top.intentKey || detectedIntent,
+      matchedOrderNo: contextMeta.orderNo || "",
+      matchKeywords: top.matchKeywords || [],
+      matchedCues: top.matchedCues || [],
+      matchedOverride: top.matchedOverride || null,
+      latest
+    };
+  }
+  const normalized = normalizeForMatch(contextText);
   const matches = state.replySkills
     .filter((skill) => skill.enabled !== false && (!options.onlyNoReply || skill.noReply))
     .map((skill) => ({
@@ -10399,7 +11695,7 @@ function detectPlatformOrderNo(text) {
 function inferOrderPlatformKey(orderNo, options = {}) {
   const normalized = normalizeOrderNo(orderNo);
   if (!normalized) return "";
-  if (/^\d{8}-\d{4,}$/.test(normalized)) return "pdd";
+  if (/^\d{6,8}-\d{4,}$/.test(normalized)) return "pdd";
 
   const explicitPlatformKey = options.explicitPlatformKey || "";
   if (explicitPlatformKey && isOrderNoCompatibleWithPlatform(normalized, explicitPlatformKey, { allowGeneric: true })) {
@@ -10411,8 +11707,8 @@ function inferOrderPlatformKey(orderNo, options = {}) {
     return recordPlatformKey;
   }
 
-  // Douyin Shop order ids often use 19 digits starting with 5, so check before generic/default numeric rules.
-  if (/^5\d{18}$/.test(normalized)) return "douyin";
+  // Douyin Shop order ids often use 19 digits starting with 69/68/5, so check before generic/default numeric rules.
+  if (/^(?:69|68|5\d)\d{17}$/.test(normalized) || /^5\d{18}$/.test(normalized)) return "douyin";
 
   const statePlatformKey = options.statePlatformKey || "";
   if (statePlatformKey && isOrderNoCompatibleWithPlatform(normalized, statePlatformKey, { allowGeneric: true })) {
@@ -11230,7 +12526,7 @@ function appendAiSuggestions(contents, options = {}) {
   const suggestions = contents.map(normalizeSuggestion).filter((suggestion) => getSuggestionTextForComposer(suggestion) || suggestion.noReply);
   const suggestion = suggestions[0];
   if (!suggestion) return;
-  state.aiSuggestions = suggestions.slice(0, 3);
+  state.aiSuggestions = suggestions.slice(0, 4);
   state.aiSuggestion = suggestion;
   state.lastSuggestionUsed = false;
   renderAiSuggestionCard();
@@ -11325,8 +12621,14 @@ function useAiSuggestion(suggestion = state.aiSuggestion) {
     toast("文案还在优化中，稍等一下。", true);
     return;
   }
-  const text = getSuggestionTextForComposer(suggestion);
-  setReplyTextContent(escapeHtml(text.replace(/^建议回复：?/, "")));
+  const text = getSuggestionTextForComposer(suggestion).replace(/^建议回复：?/, "");
+  const inlineImages = suggestion.keepDraftImages && el.replyText
+    ? [...el.replyText.querySelectorAll(".inline-draft-image")]
+    : [];
+  setReplyTextContent(escapeHtml(text));
+  if (inlineImages.length && el.replyText) {
+    inlineImages.forEach((node) => el.replyText.appendChild(node));
+  }
   state.lastSuggestionUsed = true;
   rememberAppliedSuggestionContext(suggestion, {
     steps: getSuggestionSteps(suggestion).filter((step) => step.type !== "image")
@@ -11337,6 +12639,7 @@ function useAiSuggestion(suggestion = state.aiSuggestion) {
 function clearAiSuggestion() {
   state.aiSuggestion = null;
   state.aiSuggestions = [];
+  state.aiIntentLabel = "";
   state.lastSuggestionUsed = false;
   clearAppliedSuggestionContext();
   renderAiSuggestionCard();
@@ -11369,44 +12672,92 @@ async function sendCurrentSuggestion() {
   await sendSuggestionSteps(suggestion);
 }
 
+function toggleAiCopilotCollapse() {
+  state.aiCopilotCollapsed = !state.aiCopilotCollapsed;
+  try {
+    localStorage.setItem("youchat.ai.copilotCollapsed", state.aiCopilotCollapsed ? "true" : "false");
+  } catch {}
+  renderAiSuggestionCard();
+}
+
 function renderAiSuggestionCard() {
   if (!el.aiSuggestionCard) return;
   const shouldKeepMessageBottom = isNearBottom(el.messageList);
   const suggestions = state.aiSuggestions.length ? state.aiSuggestions : state.aiSuggestion ? [state.aiSuggestion] : [];
   const hasSuggestion = Boolean(suggestions.length);
-  const sendDisabled = state.sendingMessage || !hasSuggestion || Boolean(state.aiSuggestion?.noReply) || Boolean(state.aiSuggestion?.loading);
+  const activeSuggestion = hasSuggestion
+    ? (suggestions.includes(state.aiSuggestion) ? state.aiSuggestion : suggestions[0])
+    : null;
+  if (hasSuggestion && activeSuggestion !== state.aiSuggestion) {
+    state.aiSuggestion = activeSuggestion;
+  }
+  const sendDisabled = state.sendingMessage || !hasSuggestion || Boolean(activeSuggestion?.noReply) || Boolean(activeSuggestion?.loading);
+  const collapsed = Boolean(state.aiCopilotCollapsed);
   el.aiSuggestionCard.classList.toggle("is-hidden", !hasSuggestion);
   el.aiSuggestionCard.classList.toggle("is-single", suggestions.length === 1);
   el.aiSuggestionCard.classList.toggle("is-multiple", suggestions.length > 1);
-  el.aiSuggestionCard.classList.toggle("is-no-reply", Boolean(state.aiSuggestion?.noReply));
-  el.aiSuggestionCard.classList.toggle("is-optimize", state.aiSuggestion?.type === "optimize");
-  el.aiSuggestionCard.classList.toggle("is-loading", Boolean(state.aiSuggestion?.loading));
+  el.aiSuggestionCard.classList.toggle("is-no-reply", Boolean(activeSuggestion?.noReply));
+  el.aiSuggestionCard.classList.toggle("is-optimize", activeSuggestion?.type === "optimize");
+  el.aiSuggestionCard.classList.toggle("is-loading", Boolean(activeSuggestion?.loading));
+  el.aiSuggestionCard.classList.toggle("is-collapsed", collapsed);
   el.useAi.disabled = !hasSuggestion;
   el.sendAiSuggestion.disabled = sendDisabled;
   el.applyAiSuggestion.disabled = sendDisabled;
+  if (el.toggleAiCopilotCollapse) {
+    el.toggleAiCopilotCollapse.title = collapsed ? "展开完整推荐" : "折叠为单行";
+    el.toggleAiCopilotCollapse.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  }
   if (el.refreshAiSuggestion) {
     el.refreshAiSuggestion.disabled = state.aiGenerating || !state.aiEnabled || !hasSuggestion;
     el.refreshAiSuggestion.textContent = state.aiGenerating ? "生成中" : "换一换";
   }
+  el.aiSuggestionCard.querySelectorAll(".ai-collapsed-actions button").forEach((button) => {
+    button.disabled = sendDisabled;
+  });
   if (hasSuggestion) {
-    const disabled = state.sendingMessage || Boolean(state.aiSuggestion.noReply) || Boolean(state.aiSuggestion.loading);
-    el.useAi.disabled = disabled;
-    el.sendAiSuggestion.disabled = disabled;
-    el.applyAiSuggestion.disabled = disabled;
-    el.aiSuggestionTitle.textContent = getSuggestionPanelTitle(state.aiSuggestion);
+    el.useAi.disabled = sendDisabled;
+    el.sendAiSuggestion.disabled = sendDisabled;
+    el.applyAiSuggestion.disabled = sendDisabled;
+    el.aiSuggestionTitle.textContent = getSuggestionPanelTitle(activeSuggestion);
+    if (el.aiIntentBadge) {
+      const intentLabel = state.aiIntentLabel || "";
+      el.aiIntentBadge.textContent = intentLabel;
+      el.aiIntentBadge.classList.toggle("is-hidden", !intentLabel);
+    }
+    if (el.aiSuggestionTabs) {
+      el.aiSuggestionTabs.classList.toggle("is-hidden", suggestions.length <= 1);
+      el.aiSuggestionTabs.innerHTML = suggestions.length > 1
+        ? suggestions.map((suggestion, index) => `
+          <button type="button" role="tab" aria-selected="${suggestion === activeSuggestion ? "true" : "false"}" class="ai-suggestion-tab ${suggestion === activeSuggestion ? "is-active" : ""}" data-suggestion-tab="${index}">${index + 1}${suggestion.style ? `·${escapeHtml(suggestion.style)}` : ""}</button>
+        `).join("")
+        : "";
+    }
+    if (el.aiCollapsedPreview) {
+      el.aiCollapsedPreview.textContent = formatSuggestionText(activeSuggestion).replace(/\s+/g, " ").trim();
+    }
     el.aiSuggestionText.innerHTML = suggestions.map((suggestion, index) => `
-      <article class="ai-suggestion-option ${suggestion === state.aiSuggestion ? "is-active" : ""} ${suggestion.noReply ? "is-no-reply" : ""} ${suggestion.loading ? "is-loading" : ""}" data-suggestion-index="${index}">
-        <span class="ai-suggestion-index">${index + 1}</span>
-        <div class="ai-suggestion-copy">
-          <p>${escapeHtml(formatSuggestionText(suggestion))}</p>
+      <article class="ai-suggestion-option ${suggestion === activeSuggestion ? "is-active" : ""} ${suggestion.noReply ? "is-no-reply" : ""} ${suggestion.loading ? "is-loading" : ""}" data-suggestion-index="${index}">
+        <div class="ai-suggestion-copy" data-suggestion-copy-apply="${index}" title="${suggestion.noReply || suggestion.loading ? "" : "点击将此回复填入输入框"}">
+          <p>${suggestions.length === 1 && suggestion.style ? `<span class="ai-style-pill">${escapeHtml(suggestion.style)}</span> ` : ""}${escapeHtml(formatSuggestionText(suggestion))}</p>
         </div>
         <div class="ai-suggestion-row-actions">
-          ${suggestion.type === "optimize" && suggestion.skillId ? `<button class="mini-action primary" type="button" data-suggestion-action="update-skill" data-suggestion-index="${index}">更新技能</button>` : ""}
-          <button class="mini-action" type="button" data-suggestion-action="apply" data-suggestion-index="${index}" ${suggestion.noReply || suggestion.loading ? "disabled" : ""}>采用</button>
-          <button class="mini-action" type="button" data-suggestion-action="send" data-suggestion-index="${index}" ${suggestion.noReply || suggestion.loading ? "disabled" : ""}>发送</button>
+          ${suggestion.type === "optimize" && suggestion.skillId ? `<button class="mini-action primary" type="button" data-suggestion-action="update-skill" data-suggestion-index="${index}">更新话术</button>` : ""}
+          <button class="mini-action" type="button" data-suggestion-action="apply" data-suggestion-index="${index}" ${suggestion.noReply || suggestion.loading ? "disabled" : ""}>填入</button>
+          <button class="mini-action primary" type="button" data-suggestion-action="send" data-suggestion-index="${index}" ${suggestion.noReply || suggestion.loading ? "disabled" : ""}>发送</button>
         </div>
       </article>
     `).join("");
+  } else {
+    if (el.aiSuggestionTabs) {
+      el.aiSuggestionTabs.classList.add("is-hidden");
+      el.aiSuggestionTabs.innerHTML = "";
+    }
+    if (el.aiCollapsedPreview) {
+      el.aiCollapsedPreview.textContent = "";
+    }
+    if (el.aiSuggestionText) {
+      el.aiSuggestionText.innerHTML = "";
+    }
   }
   if (shouldKeepMessageBottom) {
     requestAnimationFrame(() => scheduleMessageListBottom());
@@ -11866,13 +13217,13 @@ function renderWithdrawRiskSignal() {
   }
 
   const insight = state.withdrawRisk.signal;
-  if (state.withdrawRisk.loading && !insight) {
-    el.withdrawRiskSignal.className = "withdraw-risk-signal is-loading";
-    el.withdrawRiskSignal.innerHTML = '<strong>AI感知</strong><span>正在扫描提现/维权与客户情绪...</span>';
-    return;
-  }
-
-  if (!insight) {
+  if (
+    !insight
+    || (state.withdrawRisk.loading && !insight)
+    || insight.kind === "safe"
+    || insight.dismissed
+    || (!insight.error && (!insight.severity || insight.severity === "ok"))
+  ) {
     el.withdrawRiskSignal.className = "withdraw-risk-signal is-hidden";
     el.withdrawRiskSignal.innerHTML = "";
     return;
@@ -11886,7 +13237,7 @@ function renderWithdrawRiskSignal() {
   el.withdrawRiskSignal.innerHTML = `
     <strong>AI感知</strong>
     <span title="${escapeAttr(text)}">${escapeHtml(text)}</span>
-    ${canOpenOrders ? '<button type="button" data-withdraw-risk-action="orders">查订单</button>' : ""}
+    ${canOpenOrders ? '<button type="button" data-withdraw-risk-action="orders">定位异常单</button>' : ""}
     ${canDismiss ? '<button type="button" data-withdraw-risk-action="dismiss-toggle">消除</button>' : ""}
     ${canDismiss && state.withdrawRisk.dismissOpen ? `
       <span class="withdraw-dismiss-actions">
@@ -11929,22 +13280,48 @@ function handleWithdrawRiskSignalClick(event) {
     return;
   }
   if (action === "orders") {
-    state.orderKeyword = "";
-    setToolTab("order");
-    loadOrders(1);
+    openAbnormalOrdersView();
   }
 }
 
 function getSuggestionPanelTitle(suggestion) {
   if (!suggestion) return "AI 推荐";
   if (suggestion.type === "optimize") return "文字优化";
-  if (suggestion.type === "skill") return "技能回复";
-  return "AI 推荐";
+  if (suggestion.type === "skill") return "话术匹配";
+  return "AI 副驾";
 }
 
 function handleAiSuggestionClick(event) {
+  const tab = event.target.closest("[data-suggestion-tab]");
+  if (tab) {
+    state.aiSuggestion = state.aiSuggestions[Number(tab.dataset.suggestionTab)] || state.aiSuggestion;
+    renderAiSuggestionCard();
+    return;
+  }
+  const headBtn = event.target.closest("[data-suggestion-head-action]");
+  if (headBtn) {
+    if (headBtn.dataset.suggestionHeadAction === "apply") useAiSuggestion(state.aiSuggestion);
+    else if (headBtn.dataset.suggestionHeadAction === "send") sendCurrentSuggestion();
+    return;
+  }
+  if (event.target.closest("#aiCollapsedPreview")) {
+    if (!window.getSelection()?.toString() && state.aiSuggestion && !state.aiSuggestion.noReply && !state.aiSuggestion.loading) {
+      useAiSuggestion(state.aiSuggestion);
+    }
+    return;
+  }
   const target = event.target.closest("[data-suggestion-action]");
   if (!target) {
+    const copyArea = event.target.closest("[data-suggestion-copy-apply]");
+    if (copyArea && !event.target.closest("button") && !window.getSelection()?.toString()) {
+      const suggestion = state.aiSuggestions[Number(copyArea.dataset.suggestionCopyApply)] || state.aiSuggestion;
+      state.aiSuggestion = suggestion;
+      renderAiSuggestionCard();
+      if (suggestion && !suggestion.noReply && !suggestion.loading) {
+        useAiSuggestion(suggestion);
+      }
+      return;
+    }
     const option = event.target.closest("[data-suggestion-index]");
     if (option) {
       state.aiSuggestion = state.aiSuggestions[Number(option.dataset.suggestionIndex)] || state.aiSuggestion;
@@ -12067,9 +13444,16 @@ async function loadOrders(page = 1) {
       keyword: state.orderKeyword,
       contactId: getContactId(state.activeContact)
     });
-    state.orders = getRecords(payload).map(normalizeOrder);
+    const normalizedOrders = getRecords(payload).map((row) => normalizeOrder({ orderType: state.orderType, ...row }));
+    state.orders = normalizedOrders;
     state.orderTotal = getTotal(payload);
     state.orderPage = page;
+    state.orderContactId = getContactId(state.activeContact);
+    if (normalizedOrders.length && state.activeContact) {
+      const existingCached = getOrderCacheForContact(state.activeContact)?.allOrders || [];
+      storeOrderCacheForContact(state.activeContact, [...existingCached, ...normalizedOrders], ["youchat"]);
+      renderMessagesPreservingScroll();
+    }
     renderToolContent();
   } catch (error) {
     state.orders = [];
@@ -12225,9 +13609,16 @@ function normalizeOrder(item) {
     || detectPlatformKeyFromOrderName([item.platformName, item.platform, item.source, item.appName, item.shopType, item.orderSource, item.title, item.remark].filter(Boolean).join(" "))
     || inferOrderPlatformKey(rawOrderNo, { statePlatformKey: getOrderPlatformKey(state.orderType) })
     || getOrderPlatformKey(state.orderType);
-  return {
+  const rawStatus = item.rawStatus !== undefined && item.rawStatus !== null && item.rawStatus !== ""
+    ? item.rawStatus
+    : item.status;
+  const normalized = {
     ...item,
+    rawStatus,
     orderNo: rawOrderNo,
+    parentOrderNo: item.parentOrderNo || rawOrderNo,
+    childOrderNo: item.childOrderNo || "",
+    detailLink: normalizeLinkUrl(item.detailLink || item.link || ""),
     status: [item.statusStr, item.reStatusStr].filter(Boolean).join("/") || item.statusName || item.status || "未知",
     amount: item.payment ?? item.amount ?? item.orderAmount ?? item.price ?? "-",
     income: item.commission ?? item.income ?? item.commissionAmount ?? "-",
@@ -12237,12 +13628,18 @@ function normalizeOrder(item) {
     title: item.title || item.goodsName || item.remark || "",
     imageUrl: item.imageUrl || item.img || "",
     platformKey,
-    platformName: orderTypeLabel(item.orderType ?? item.type ?? state.orderType),
-    createdAt: formatUnixOrDate(item.createdt || item.createTime || item.createdAt || item.orderTime),
-    paidAt: formatUnixOrDate(item.paydt || item.payTime || item.paymentTime),
-    flowAt: formatUnixOrDate(item.accountdt || item.unfreezeTime || item.refundFinishTime || item.refundCreateTime),
+    platformName: item.platformName || orderTypeLabel(item.orderType ?? item.type ?? state.orderType),
+    createdAt: item.createdAt || formatUnixOrDate(item.createdt || item.createTime || item.createdAt || item.orderTime),
+    paidAt: item.paidAt || formatUnixOrDate(item.paydt || item.payTime || item.paymentTime),
+    flowAt: item.flowAt || formatUnixOrDate(item.accountdt || item.unfreezeTime || item.refundFinishTime || item.refundCreateTime),
+    ym: item.ym || formatOrderYearMonth(item.createdt || item.createTime || item.orderTime || item.paydt),
+    sortTimestamp: getTimeValue(item.paydt || item.createdt || item.createTime || item.createdAt || item.orderTime || 0),
     note: item.statusStr || item.remark || item.note || ""
   };
+  normalized.anomaly = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.classifyOrderAbnormality(normalized)
+    : { abnormal: false, kind: "normal", severity: "ok", priority: 0, badgeLabel: "", blocksWithdraw: false, reason: "" };
+  return normalized;
 }
 
 function normalizeAccountDetail(item) {
@@ -12260,7 +13657,7 @@ function usesInternalToolScroll(tab = state.activeTool) {
   return tab === "history" || tab === "skill" || tab === "quick" || tab === "campaign";
 }
 
-function setToolTab(tab) {
+function setToolTab(tab, options = {}) {
   state.activeTool = tab;
   if (isMobileWorkbench()) setMobilePanel("tool");
   else if (isTabletWorkbench()) toggleToolDrawer(true);
@@ -12274,6 +13671,7 @@ function setToolTab(tab) {
   el.toolContent?.classList.toggle("is-quick-tool", tab === "quick");
   el.toolContent?.classList.toggle("is-campaign-tool", tab === "campaign");
   renderToolContent();
+  syncMobileChrome();
   if (
     tab === "history" &&
     state.historyMessages.length &&
@@ -12281,7 +13679,7 @@ function setToolTab(tab) {
   ) {
     scrollElementToBottom(el.toolContent.querySelector("[data-history-list]"), { force: true, watchImages: true });
   }
-  loadToolDataForActiveTab();
+  if (!options.skipLoad) loadToolDataForActiveTab();
 }
 
 function loadToolDataForActiveTab() {
@@ -12299,6 +13697,14 @@ function loadToolDataForActiveTab() {
     return loadCampaignSkill({ silent: Boolean(state.campaignSkill) });
   }
   if (tab === "order" && getContactUserName(state.activeContact)) {
+    if (state.orderAbnormalOnly) {
+      const cached = getOrderCacheForContact(state.activeContact);
+      if (cached) {
+        renderToolContent();
+        return Promise.resolve();
+      }
+      return scanCustomerAbnormalOrders({ auto: true });
+    }
     return loadOrders(state.orderPage || 1);
   }
   if (tab === "detail" && getContactUserName(state.activeContact) !== state.accountDetailsUserName) {
@@ -12342,7 +13748,11 @@ function restoreToolScrollSnapshot(snapshot) {
 function renderToolContent() {
   const contact = state.activeContact;
   const scrollSnapshot = captureToolScrollSnapshot();
-  const finishRender = () => restoreToolScrollSnapshot(scrollSnapshot);
+  const finishRender = () => {
+    syncOrderTabBadge();
+    renderToolContextStrip();
+    restoreToolScrollSnapshot(scrollSnapshot);
+  };
   const usesInternalScroll = usesInternalToolScroll(state.activeTool);
   el.toolContent.classList.toggle("is-history-tool", state.activeTool === "history");
   el.toolContent.classList.toggle("is-compact-tool", !usesInternalScroll);
@@ -12367,43 +13777,121 @@ function renderToolContent() {
     const userLongId = getContactUserId(contact, rawInfo);
     const parentId = firstValue(rawInfo.parentIdStr, rawInfo.parentUserIdStr, rawInfo.parentId, rawInfo.parentUserId, "-");
     const unionUserId = firstValue(rawInfo.unionUserIdStr, rawInfo.unionUserId, "--");
-    const remark = getContactRemark(contact, rawInfo);
+    const displayName = getContactDisplayName(contact, info);
+    const rawRemark = getContactRemark(contact, rawInfo);
+    const remark = isSameDisplayText(rawRemark, displayName) ? "" : rawRemark;
     const memberTags = getUserMemberTagList(info);
     const normalTags = getUserNormalTagList(info);
+    const vipName = info.userTypeName || "普通会员";
+    const vipTier = window.YouChatWorkbenchUx?.classifyVipTier?.(vipName) || "normal";
+    const channelMeta = getContactChannelMeta(contact);
+    const urgency = getContactUrgencyProfile(contact);
+    const anomalySummary = getActiveAbnormalOrderSummary();
+    const channelTypeText = robotTypeName(robot.robotType ?? contact.robotType);
+
+    const detailEntries = [
+      { label: "微信ID", value: info.userName || contact.userName, copyable: true },
+      { label: "会话ID", value: getContactId(contact), copyable: true },
+      { label: "上级ID", value: parentId, copyable: true },
+      { label: "个微用户ID", value: userLongId, copyable: true },
+      { label: "企微用户ID", value: firstValue(rawInfo.workWxUserIdStr, rawInfo.workWxUserId, "--"), copyable: true },
+      { label: "多端用户ID", value: unionUserId, copyable: true },
+      { label: "机器人ID", value: robot.robotUniqueIdStr || robot.robotUniqueId || contact.robotUniqueIdStr || contact.robotUniqueId, copyable: true },
+      { label: "机器人wxid", value: robot.robotId || contact.robotId, copyable: true },
+      { label: "机器人昵称", value: robot.robotRemark || robot.robotName || contact.robotName, copyable: false },
+      { label: "机器人备注", value: robot.robotRemark || "-", copyable: false },
+      { label: "通道类型", value: channelTypeText, isChannel: true }
+    ];
+    const isEmptyFieldVal = (val) => {
+      const s = String(val ?? "").trim();
+      return !s || s === "-" || s === "--" || s === "未知";
+    };
+    const renderDetailRow = (entry) => {
+      if (entry.isChannel) {
+        return `
+          <div class="kv-row">
+            <span>${escapeHtml(entry.label)}</span>
+            <span class="kv-value">${renderContactTypeBadge(contact)}${entry.value && !isEmptyFieldVal(entry.value) ? ` <small class="kv-channel-sub">${escapeHtml(entry.value)}</small>` : ""}</span>
+          </div>
+        `;
+      }
+      return kv(entry.label, entry.value, entry.copyable);
+    };
+    const populatedRows = detailEntries.filter((e) => e.isChannel || !isEmptyFieldVal(e.value));
+    const emptyRows = detailEntries.filter((e) => !e.isChannel && isEmptyFieldVal(e.value));
+
     el.toolContent.innerHTML = `
-      <section class="tool-section">
-        <h3><span>用户信息</span><button class="mini-action" type="button" data-action="refresh-user">刷新</button></h3>
-        <div class="tool-section-body">
-          ${kv("昵称", info.nickName || info.userNick || contact.userNick)}
-          ${kv("用户ID", userLongId, true)}
-          ${kv("微信ID", info.userName || contact.userName, true)}
-          ${kv("会话ID", getContactId(contact), true)}
-          ${kv("上级ID", parentId, true)}
-          ${kvEditable("会员类型", info.userTypeName || "-", "edit-user-type")}
-          ${kvEditable("会员标签", formatTags(memberTags), "edit-member-tags")}
-          ${kvEditable("余额", formatMoney(info.balance), "edit-balance")}
-          ${kvEditable("积分", info.integral ?? "-", "edit-integral")}
-          ${kv("有效订单数", info.validOrderCount ?? "-")}
-          ${kvEditable("备注", remark || "-", "edit-user-remark")}
-          ${kvEditable("标签", formatTags(normalTags), "edit-user-tags")}
+      <section class="tool-section user-hero-card is-channel-${escapeAttr(channelMeta.key)}">
+        <div class="user-hero-top">
+          ${renderAvatarWithChannel(contact, { className: "user-hero-avatar", info })}
+          <div class="user-hero-copy">
+            <div class="user-hero-name-row">
+              <strong>${escapeHtml(displayName)}</strong>
+              <span class="user-vip-pill is-vip-${escapeAttr(vipTier)}">${escapeHtml(vipName)}</span>
+            </div>
+            <div class="user-hero-badges-row">
+              ${renderContactTypeBadge(contact)}
+              ${renderUrgencyBadge(urgency)}
+              ${remark ? `<span class="user-hero-remark">${escapeHtml(remark)}</span>` : ""}
+            </div>
+            <div class="user-hero-sub-row">
+              <span class="user-hero-id-wrap">ID ${copyButton(userLongId || "-", "user-hero-id")}</span>
+            </div>
+          </div>
+          <div class="user-hero-actions">
+            <button class="mini-action warn" type="button" data-action="open-abnormal-orders" title="快速定位阻碍提现异常单">异常单${anomalySummary.abnormalCount ? `(${anomalySummary.abnormalCount})` : ""}</button>
+            <button class="mini-action" type="button" data-action="refresh-user">刷新</button>
+          </div>
+        </div>
+        <div class="user-kpi-grid">
+          <button class="user-kpi-tile is-kpi-balance" type="button" data-action="edit-balance" title="点击调整余额">
+            <span>账户余额</span>
+            <strong>${escapeHtml(formatCurrency(info.balance))}</strong>
+            <em>修改</em>
+          </button>
+          <button class="user-kpi-tile is-kpi-integral" type="button" data-action="edit-integral" title="点击调整积分">
+            <span>当前积分</span>
+            <strong>${escapeHtml(String(info.integral ?? "-"))}</strong>
+            <em>修改</em>
+          </button>
+          <button class="user-kpi-tile ${anomalySummary.abnormalCount > 0 ? "is-kpi-alert" : "is-kpi-orders"}" type="button" data-action="open-abnormal-orders" title="点击核查客户异常与维权订单">
+            <span>有效订单</span>
+            <strong>${escapeHtml(String(info.validOrderCount ?? "-"))}</strong>
+            <em>${anomalySummary.abnormalCount > 0 ? `异常 ${anomalySummary.abnormalCount} 笔` : "查异常"}</em>
+          </button>
+        </div>
+        <div class="user-tags-bar">
+          <div class="user-tags-list">
+            ${memberTags.map((tag) => {
+              const tone = window.YouChatWorkbenchUx?.classifyTagTone?.(tag, true) || "member";
+              return `<span class="user-tag-pill is-${escapeAttr(tone)}">${escapeHtml(tag)}</span>`;
+            }).join("")}
+            ${normalTags.map((tag) => {
+              const tone = window.YouChatWorkbenchUx?.classifyTagTone?.(tag, false) || "normal";
+              return `<span class="user-tag-pill is-${escapeAttr(tone)}">${escapeHtml(tag)}</span>`;
+            }).join("")}
+            ${!memberTags.length && !normalTags.length ? '<span class="user-tag-empty">暂无标签</span>' : ""}
+          </div>
+          <div class="user-quick-edits">
+            <button class="mini-action user-edit-pill" type="button" data-action="edit-user-type">改等级</button>
+            <button class="mini-action user-edit-pill" type="button" data-action="edit-member-tags">改会标</button>
+            <button class="mini-action user-edit-pill" type="button" data-action="edit-user-remark">改备注</button>
+            <button class="mini-action user-edit-pill" type="button" data-action="edit-user-tags">改标签</button>
+          </div>
         </div>
       </section>
-      <section class="tool-section">
-        <h3><span>机器人信息</span><button class="mini-action" type="button" data-action="refresh-user">刷新</button></h3>
+      <section class="tool-section user-detail-card">
+        <h3><span>账户与机器人详情</span><div><button class="mini-action" type="button" data-action="refresh-robot-info">同步服务端</button> <button class="mini-action ghost" type="button" data-action="refresh-user">刷新</button></div></h3>
         <div class="tool-section-body">
-          ${kv("id", robot.robotUniqueIdStr || robot.robotUniqueId || contact.robotUniqueIdStr || contact.robotUniqueId, true)}
-          ${kv("wxid", robot.robotId || contact.robotId, true)}
-          ${kv("昵称", robot.robotRemark || robot.robotName || contact.robotName)}
-          ${kv("备注", robot.robotRemark || "-")}
-          ${kv("类型", robotTypeName(robot.robotType ?? contact.robotType))}
-        </div>
-      </section>
-      <section class="tool-section">
-        <h3><span>多端用户信息</span><button class="mini-action" type="button" data-action="refresh-user">刷新</button></h3>
-        <div class="tool-section-body">
-          ${kv("个微用户ID", userLongId, true)}
-          ${kv("企微用户ID", firstValue(rawInfo.workWxUserIdStr, rawInfo.workWxUserId, "--"), true)}
-          ${kv("多端用户ID", unionUserId, true)}
+          ${populatedRows.map(renderDetailRow).join("")}
+          ${emptyRows.length ? `
+            <details class="user-more-details">
+              <summary>其余 ${emptyRows.length} 项未填字段</summary>
+              <div class="user-more-body">
+                ${emptyRows.map(renderDetailRow).join("")}
+              </div>
+            </details>
+          ` : ""}
         </div>
       </section>
     `;
@@ -12426,11 +13914,12 @@ function renderToolContent() {
   if (state.activeTool === "order") {
     el.toolContent.innerHTML = `
       <section class="tool-section order-section">
-        <h3><span>订单</span><button class="mini-action" type="button" data-action="refresh-order">刷新</button></h3>
+        <h3><span>订单</span><div class="order-head-actions"><button class="mini-action ghost" type="button" data-action="export-orders-csv" title="导出当前列表为 Excel 兼容 CSV">导出CSV</button><button class="mini-action" type="button" data-action="refresh-order">刷新</button></div></h3>
         ${renderOrderFilters()}
         ${renderOrders()}
       </section>
     `;
+    syncMobileChrome();
     finishRender();
     return;
   }
@@ -12461,7 +13950,7 @@ function renderQuickReplyPanel() {
       <h3><span>快捷回复</span><button class="mini-action" type="button" data-action="refresh-faq">刷新</button></h3>
       <div class="quick-search">
         <input data-faq-keyword value="${escapeAttr(state.faqKeyword)}" placeholder="搜索快捷回复" />
-        <button type="button" class="icon-search-button" data-action="search-faq" title="搜索快捷回复" aria-label="搜索快捷回复"><i class="native-icon bfi-search" aria-hidden="true"></i></button>
+        <button type="button" class="icon-search-button" data-action="search-faq" title="搜索快捷回复" aria-label="搜索快捷回复">${uiIcon("search")}</button>
       </div>
       <div class="quick-tabs" role="group" aria-label="快捷回复分类">
         ${categories.map((item) => `
@@ -12475,14 +13964,15 @@ function renderQuickReplyPanel() {
         ${state.faqs.length ? state.faqs.map((faq, index) => `
           <article class="quick-row">
             <span class="quick-index">${index + 1}</span>
-            <button class="quick-copy" type="button" data-copy="${escapeAttr(faq.content)}" title="复制快捷回复" aria-label="复制快捷回复"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>
+            <button class="quick-copy" type="button" data-copy="${escapeAttr(faq.content)}" title="复制快捷回复" aria-label="复制快捷回复">${uiIcon("copy")}</button>
             <div class="quick-main">
               <strong>${escapeHtml(faq.title)}</strong>
               <p>${escapeHtml(faq.content)}</p>
             </div>
             <div class="quick-actions">
               <button class="mini-action" type="button" data-quick-send="${escapeAttr(faq.content)}">发送</button>
-              <button class="mini-action" type="button" data-quick-fill="${escapeAttr(faq.content)}">编辑</button>
+              <button class="mini-action" type="button" data-quick-fill="${escapeAttr(faq.content)}">填入</button>
+              <button class="mini-action ghost" type="button" data-quick-edit="${escapeAttr(faq.id)}">改</button>
             </div>
           </article>
         `).join("") : `<p class="empty-state">${state.faqLoading ? "快捷回复加载中..." : "当前分类没有返回快捷回复。"}</p>`}
@@ -12494,34 +13984,36 @@ function renderQuickReplyPanel() {
 function renderSkillReplyPanel() {
   const suggestion = buildSkillSuggestion();
   const groups = filterReplySkills(suggestion);
-  const autoText = state.skillAutoReply ? "自动回复已开" : "仅推荐";
-  const learnText = state.skillAutoLearn ? "自动学习已开" : "自动学习已关";
+  const autoText = state.skillAutoReply ? "自动回复已开" : "仅辅助推荐";
+  const learnText = state.skillAutoLearn ? "记录待审已开" : "自动收集已关";
   const matchText = suggestion?.skillId
-    ? suggestion.noReply ? "命中无需回复 skill" : "命中可回复 skill"
+    ? suggestion.noReply ? "命中无需回复话术" : `命中话术 (${Math.round(Number(suggestion.confidence || 0.7) * 100)}%)`
     : "未命中";
   return `
     <section class="tool-section skill-section">
       <h3>
-        <span>技能回复</span>
+        <span>话术库</span>
         <div class="skill-head-actions">
-          <button class="mini-action" type="button" data-action="refresh-skills">刷新</button>
-          <button class="mini-action" type="button" data-action="trim-skill-learning">清理学习</button>
+          <button class="mini-action primary" type="button" data-action="new-skill">新建话术</button>
+          <button class="mini-action" type="button" data-action="cleanup-skills">清理脏词</button>
+          <button class="mini-action ghost" type="button" data-action="open-training-center">审核中心</button>
         </div>
       </h3>
       <div class="skill-controls">
-        <label><input type="checkbox" data-action="toggle-skill-auto" ${state.skillAutoReply ? "checked" : ""}> 自动回复</label>
-        <label><input type="checkbox" data-action="toggle-skill-learn" ${state.skillAutoLearn ? "checked" : ""}> 自动学习</label>
+        <label><input type="checkbox" data-action="toggle-skill-auto" ${state.skillAutoReply ? "checked" : ""}> 高置信自动回复</label>
+        <label><input type="checkbox" data-action="toggle-skill-learn" ${state.skillAutoLearn ? "checked" : ""}> 收集待审回复</label>
+        <button class="mini-action ghost" type="button" data-action="refresh-skills">刷新</button>
       </div>
       <div class="quick-search">
-        <input data-skill-keyword value="${escapeAttr(state.skillKeyword)}" placeholder="搜索技能、关键词、话术" />
-        <button type="button" class="icon-search-button" data-action="search-skills" title="搜索技能" aria-label="搜索技能"><i class="native-icon bfi-search" aria-hidden="true"></i></button>
+        <input data-skill-keyword value="${escapeAttr(state.skillKeyword)}" placeholder="搜索话术标题、关键词、内容" />
+        <button type="button" class="icon-search-button" data-action="search-skills" title="搜索话术" aria-label="搜索话术">${uiIcon("search")}</button>
       </div>
       <div class="skill-summary">
-        <span>${escapeHtml(autoText)} / ${escapeHtml(learnText)}</span>
-        <span>${escapeHtml(matchText)} / ${state.replySkillsLoading ? "加载中" : `${state.replySkills.length} 个 skill`}</span>
+        <span>${escapeHtml(autoText)} · ${escapeHtml(learnText)}</span>
+        <span>${escapeHtml(matchText)} · ${state.replySkillsLoading ? "加载中" : `${state.replySkills.length} 条`}</span>
       </div>
       <div class="skill-panel-scroll">
-        <div class="skill-tabs" role="group" aria-label="技能分类">
+        <div class="skill-tabs" role="group" aria-label="话术分类">
           ${buildSkillCategoryTabs(suggestion).map((item) => `
             <button class="${item.value === state.skillCategory ? "is-active" : ""}" type="button" data-skill-category="${escapeAttr(item.value)}">
               ${escapeHtml(item.label)}
@@ -12529,7 +14021,7 @@ function renderSkillReplyPanel() {
           `).join("")}
         </div>
         ${renderSkillMatchHint(suggestion)}
-        ${groups.length ? groups.map((group) => renderSkillGroup(group, suggestion)).join("") : '<p class="empty-state skill-empty">没有匹配的 skill。</p>'}
+        ${groups.length ? groups.map((group) => renderSkillGroup(group, suggestion)).join("") : '<p class="empty-state skill-empty">没有匹配的话术，可点击上方“新建话术”或“审核中心”补充。</p>'}
       </div>
     </section>
   `;
@@ -12643,7 +14135,32 @@ function renderCampaignFindingRow(finding) {
   `;
 }
 
+function getAvailableAiModels() {
+  return [...new Set([
+    state.aiModel,
+    ...(state.aiModelOptions || []),
+    "gpt-6-luna",
+    "gpt-5.4-mini",
+    "gpt-4.1"
+  ].filter(Boolean))];
+}
+
 function renderCampaignToolPanel() {
+  if (window.YouChatCampaignUI?.renderPanel) {
+    return `<div class="campaign-tool-view">${window.YouChatCampaignUI.renderPanel({
+      data: state.campaignSkill,
+      loading: state.campaignSkillLoading,
+      scanning: state.campaignSkillScanning,
+      saving: state.campaignSkillSaving,
+      statusFilter: state.campaignStatusFilter,
+      configOpen: state.campaignConfigOpen,
+      activeContactId: String(getContactId(state.activeContact) || ""),
+      aiModels: getAvailableAiModels(),
+      escapeHtml,
+      formatMoney,
+      formatShortDateTime
+    })}</div>`;
+  }
   return `<div class="campaign-tool-view">${renderCampaignSkillInspector()}</div>`;
 }
 
@@ -12781,13 +14298,49 @@ async function repairDatabaseFromModal() {
   }
 }
 
+function getMatchedSkillIds(suggestion = null) {
+  const ids = [];
+  const seen = new Set();
+  const pushId = (val) => {
+    const str = String(val || "").trim();
+    if (!str || seen.has(str)) return;
+    seen.add(str);
+    ids.push(str);
+  };
+  if (suggestion?.skillId) pushId(suggestion.skillId);
+  if (window.YouChatKnowledge?.matchKnowledgeEntries) {
+    const latest = typeof getLatestSkillTriggerMessage === "function"
+      ? getLatestSkillTriggerMessage()
+      : getLatestActionableInboundMessage();
+    if (latest) {
+      const contextText = typeof getSkillMatchText === "function" ? getSkillMatchText(latest) : String(latest.content || "");
+      const meta = typeof collectSkillContextMeta === "function" ? collectSkillContextMeta(latest, contextText) : {};
+      const matches = window.YouChatKnowledge.matchKnowledgeEntries(state.replySkills, {
+        messageText: String(latest.content || contextText || ""),
+        historyText: contextText,
+        platformKey: meta.platformKey || window.YouChatKnowledge.detectPlatformFromText(contextText) || "",
+        intentKey: meta.intentKey || window.YouChatKnowledge.detectIntentFromText(contextText) || "",
+        isSystemNotice: Boolean(latest.isSystemNotice || latest.direction === "system")
+      }, { limit: 3, minConfidence: 0.62 }) || [];
+      matches.forEach((m) => {
+        if (ids.length < 2 && m?.entry?.id && Number(m.confidence || 0) >= 0.62) {
+          pushId(m.entry.id);
+        }
+      });
+    }
+  }
+  return ids;
+}
+
 function filterReplySkills(suggestion = null) {
   const keyword = normalizeForMatch(state.skillKeyword);
-  const matchedId = suggestion?.skillId ? String(suggestion.skillId) : "";
+  const matchedIds = getMatchedSkillIds(suggestion);
+  const matchedSet = new Set(matchedIds);
+  const primaryMatchedId = matchedIds[0] || "";
   const ranked = [...state.replySkills]
     .filter((skill) => {
       if (!keyword) return true;
-      if (matchedId && String(skill.id) === matchedId) return true;
+      if (matchedSet.has(String(skill.id))) return true;
       return normalizeForMatch([
         skill.title,
         ...(skill.keywords || []),
@@ -12800,23 +14353,34 @@ function filterReplySkills(suggestion = null) {
       sortScore: buildSkillGroupScore(skill, suggestion)
     }))
     .sort((a, b) => {
-      const aMatched = matchedId && String(a.skill.id) === matchedId;
-      const bMatched = matchedId && String(b.skill.id) === matchedId;
+      const aMatched = primaryMatchedId && String(a.skill.id) === primaryMatchedId;
+      const bMatched = primaryMatchedId && String(b.skill.id) === primaryMatchedId;
       if (aMatched !== bMatched) return aMatched ? -1 : 1;
       const scoreDelta = Number(b.sortScore || 0) - Number(a.sortScore || 0);
       if (scoreDelta) return scoreDelta;
       return Number(b.skill.priority || 0) - Number(a.skill.priority || 0);
     });
   const scoped = ranked.filter(({ skill }) => shouldKeepSkillInActiveCategory(skill, suggestion));
-  if (state.skillCategory === SKILL_CATEGORY_CURRENT) {
-    return scoped.length
-      ? [{ key: SKILL_CATEGORY_CURRENT, label: "当前匹配", skills: scoped.map((item) => item.skill) }]
-      : [];
-  }
+
+  const pinnedSkills = [];
+  const remaining = [];
+  scoped.forEach(({ skill }) => {
+    if (matchedSet.has(String(skill.id))) pinnedSkills.push(skill);
+    else remaining.push(skill);
+  });
 
   const grouped = [];
+  if (pinnedSkills.length) {
+    grouped.push({
+      key: "matched-pinned",
+      label: "当前命中 · 已置顶",
+      pinned: true,
+      skills: pinnedSkills
+    });
+  }
+
   const byCategory = new Map();
-  scoped.forEach(({ skill }) => {
+  remaining.forEach((skill) => {
     const key = getSkillCategoryToken(skill);
     if (!byCategory.has(key)) byCategory.set(key, []);
     byCategory.get(key).push(skill);
@@ -12840,10 +14404,9 @@ function filterReplySkills(suggestion = null) {
   return grouped;
 }
 
-function buildSkillCategoryTabs(suggestion = null) {
+function buildSkillCategoryTabs() {
   const items = [
-    { value: SKILL_CATEGORY_CURRENT, label: "当前匹配" },
-    { value: SKILL_CATEGORY_ALL, label: "全部" }
+    { value: SKILL_CATEGORY_ALL, label: `全部 (${state.replySkills.length})` }
   ];
   SKILL_PLATFORM_DEFS.forEach((platform) => {
     items.push({ value: `platform:${platform.key}`, label: platform.label });
@@ -12855,16 +14418,11 @@ function buildSkillCategoryTabs(suggestion = null) {
   return items.filter((item, index, array) => array.findIndex((entry) => entry.value === item.value) === index);
 }
 
-function getSkillCategoryMeta(value, suggestion = null) {
-  if (value === SKILL_CATEGORY_CURRENT) {
-    if (suggestion?.platformKey || suggestion?.intentKey) {
-      const tags = [getPlatformLabelByKey(suggestion.platformKey), getIntentLabelByKey(suggestion.intentKey)].filter(Boolean).join(" / ");
-      return { label: "当前匹配", description: tags || "按当前上下文相似度排序" };
-    }
-    return { label: "当前匹配", description: "按当前上下文相似度排序" };
+function getSkillCategoryMeta(value) {
+  if (value === SKILL_CATEGORY_ALL || value === SKILL_CATEGORY_CURRENT) {
+    return { label: "全部", description: "浏览全部话术（命中自动置顶）" };
   }
-  if (value === SKILL_CATEGORY_ALL) return { label: "全部", description: "浏览全部 skill" };
-  if (value === SKILL_CATEGORY_UNCATEGORIZED) return { label: "其他", description: "暂未归类的 skill" };
+  if (value === SKILL_CATEGORY_UNCATEGORIZED) return { label: "其他", description: "暂未归类的话术" };
   if (String(value).startsWith("platform:")) {
     const key = String(value).split(":")[1];
     return { label: getPlatformLabelByKey(key) || "平台", description: "按订单平台归类" };
@@ -12873,21 +14431,12 @@ function getSkillCategoryMeta(value, suggestion = null) {
     const key = String(value).split(":")[1];
     return { label: getIntentLabelByKey(key) || "意图", description: "按客户问题类型归类" };
   }
-  return { label: "skill", description: "" };
+  return { label: "话术", description: "" };
 }
 
 function shouldKeepSkillInActiveCategory(skill, suggestion = null) {
-  const category = state.skillCategory;
-  if (category === SKILL_CATEGORY_ALL) return true;
-  if (category === SKILL_CATEGORY_CURRENT) {
-    if (!suggestion?.skillId) return false;
-    const targetPlatform = suggestion.platformKey || "";
-    const targetIntent = suggestion.intentKey || "";
-    if (String(skill.id) === String(suggestion.skillId)) return true;
-    if (targetPlatform && getSkillPlatformKeys(skill).includes(targetPlatform)) return true;
-    if (targetIntent && getSkillIntentKeys(skill).includes(targetIntent)) return true;
-    return false;
-  }
+  const category = state.skillCategory || SKILL_CATEGORY_ALL;
+  if (category === SKILL_CATEGORY_ALL || category === SKILL_CATEGORY_CURRENT) return true;
   if (category === SKILL_CATEGORY_UNCATEGORIZED) {
     return getSkillCategoryToken(skill) === SKILL_CATEGORY_UNCATEGORIZED;
   }
@@ -12908,14 +14457,16 @@ function buildSkillGroupScore(skill, suggestion = null) {
 }
 
 function renderSkillGroup(group, suggestion = null) {
+  const matchedSet = new Set(getMatchedSkillIds(suggestion));
+  const isPinnedGroup = Boolean(group.pinned);
   return `
-    <section class="skill-group">
+    <section class="skill-group ${isPinnedGroup ? "is-pinned-group" : ""}">
       <header class="skill-group-header">
-        <strong>${escapeHtml(group.label)}</strong>
+        <strong>${isPinnedGroup ? '<span class="skill-pinned-dot" aria-hidden="true"></span>' : ""}${escapeHtml(group.label)}</strong>
         <span>${group.skills.length} 条</span>
       </header>
-      <div class="skill-list ${suggestion?.skillId ? "has-active-match" : ""}">
-        ${group.skills.map((skill, index) => renderSkillRow(skill, index, suggestion)).join("")}
+      <div class="skill-list ${matchedSet.size ? "has-active-match" : ""}">
+        ${group.skills.map((skill, index) => renderSkillRow(skill, index, suggestion, matchedSet)).join("")}
       </div>
     </section>
   `;
@@ -12923,10 +14474,10 @@ function renderSkillGroup(group, suggestion = null) {
 
 function renderSkillMatchHint(suggestion) {
   if (!suggestion) {
-    return '<div class="skill-inline-hint muted"><strong>当前未命中 skill</strong><span>AI 会结合快捷回复兜底</span></div>';
+    return '<div class="skill-inline-hint muted"><strong>当前会话暂未命中特定话术</strong><span>下方已展示全部话术，触发命中后将自动置顶高亮</span></div>';
   }
   const tags = [
-    suggestion.noReply ? "无需回复" : suggestion.allowAutoReply ? "可自动回复" : "建议回复",
+    suggestion.noReply ? "无需回复" : suggestion.allowAutoReply ? "可自动回复" : "推荐回复",
     suggestion.platformKey ? getPlatformLabelByKey(suggestion.platformKey) : "",
     suggestion.intentKey ? getIntentLabelByKey(suggestion.intentKey) : "",
     suggestion.learnedFromOverride ? `已学习 ${suggestion.overrideCount || 1} 次` : "",
@@ -12934,7 +14485,7 @@ function renderSkillMatchHint(suggestion) {
   ].filter(Boolean);
   return `
     <div class="skill-inline-hint ${suggestion.noReply ? "muted" : "is-hit"}">
-      <strong>${escapeHtml(suggestion.noReply ? "命中无需回复" : "已命中 skill")}</strong>
+      <strong>${escapeHtml(suggestion.noReply ? "已命中 · 无需回复" : "已命中置顶")}</strong>
       <span>${tags.map(escapeHtml).join(" / ") || escapeHtml(suggestion.title || "")}</span>
     </div>
   `;
@@ -12952,7 +14503,7 @@ function renderSkillMatchCard(suggestion) {
     <div class="skill-match-card ${suggestion.noReply ? "no-reply" : ""}">
       <div class="skill-match-top">
         <div class="skill-match-head">
-          <strong>${escapeHtml(suggestion.title || "技能命中")}</strong>
+          <strong>${escapeHtml(suggestion.title || "话术命中")}</strong>
           ${metaTags.length ? `<div class="skill-match-tags">${metaTags.map((item) => `<span class="skill-meta-tag">${escapeHtml(item)}</span>`).join("")}</div>` : ""}
         </div>
         <div class="skill-match-actions">
@@ -12967,8 +14518,10 @@ function renderSkillMatchCard(suggestion) {
   `;
 }
 
-function renderSkillRow(skill, index, suggestion = null) {
+function renderSkillRow(skill, index, suggestion = null, matchedSet = null) {
   const status = skill.noReply ? "无需回复" : skill.allowAutoReply ? "可自动" : "推荐";
+  const resolvedMatchedSet = matchedSet || new Set(getMatchedSkillIds(suggestion));
+  const isMatched = resolvedMatchedSet.has(String(skill.id));
   const replyProfile = skill.noReply
     ? {
       text: skill.fallback || "无需回复",
@@ -12983,12 +14536,10 @@ function renderSkillRow(skill, index, suggestion = null) {
       contextText: suggestion?.contextText || "",
       platformKey: suggestion?.platformKey || "",
       intentKey: suggestion?.intentKey || "",
-      preferLearned: Boolean(suggestion?.skillId)
+      preferLearned: isMatched
     });
   const content = skill.noReply ? (skill.fallback || "无需回复") : replyProfile.text;
   const imageCount = replyProfile.imageCount;
-  const isMatched = suggestion?.skillId && String(skill.id) === String(suggestion.skillId);
-  const isDimmed = suggestion?.skillId && !isMatched;
   const overrideCount = replyProfile.overrideCount;
   const platformLabel = getPlatformLabelByKey(getSkillPlatformKeys(skill)[0]);
   const intentLabel = getIntentLabelByKey(getSkillIntentKeys(skill)[0]);
@@ -13014,23 +14565,25 @@ function renderSkillRow(skill, index, suggestion = null) {
     ? `学习覆盖 ${skill.manualOverrides.length} 条`
     : "基线话术";
   return `
-    <article class="skill-row ${skill.enabled === false ? "is-disabled" : ""} ${isMatched ? "is-matched" : ""} ${isDimmed ? "is-dimmed" : ""}">
+    <article class="skill-row ${skill.enabled === false ? "is-disabled" : ""} ${isMatched ? "is-matched" : ""}">
       <div class="skill-row-aside">
         <span class="quick-index">${isMatched ? "中" : index + 1}</span>
-        <button class="quick-copy" type="button" data-copy="${escapeAttr(content)}" title="复制技能" aria-label="复制技能"><i class="native-icon bfi-copy" aria-hidden="true"></i></button>
+        <button class="quick-copy" type="button" data-copy="${escapeAttr(content)}" title="复制话术" aria-label="复制话术">${uiIcon("copy")}</button>
       </div>
       <div class="skill-row-main">
         <div class="skill-row-head">
           <div class="skill-row-title">
             <div class="skill-row-titleline">
-              <strong>${escapeHtml(skill.title || "未命名 skill")}</strong>
+              ${isMatched ? '<span class="skill-hit-badge">命中置顶</span>' : ""}
+              <strong>${escapeHtml(skill.title || "未命名话术")}</strong>
               <em>${escapeHtml(status)}</em>
             </div>
             ${metaTags.length ? `<div class="skill-meta-tags">${metaTags.map((item) => `<span class="skill-meta-tag">${escapeHtml(item)}</span>`).join("")}</div>` : ""}
           </div>
           <div class="skill-row-actions">
             <button class="mini-action" type="button" data-skill-apply="${escapeAttr(skill.id)}" ${skill.noReply || state.sendingMessage ? "disabled" : ""}>采用</button>
-            <button class="mini-action" type="button" data-skill-send="${escapeAttr(skill.id)}" ${skill.noReply || state.sendingMessage ? "disabled" : ""}>发送</button>
+            <button class="mini-action primary" type="button" data-skill-send="${escapeAttr(skill.id)}" ${skill.noReply || state.sendingMessage ? "disabled" : ""}>发送</button>
+            <button class="mini-action" type="button" data-skill-edit="${escapeAttr(skill.id)}">编辑</button>
             <button class="mini-action" type="button" data-skill-optimize="${escapeAttr(skill.id)}" ${skill.noReply || state.sendingMessage ? "disabled" : ""}>优化</button>
             <button class="mini-action ghost" type="button" data-skill-reset-learning="${escapeAttr(skill.id)}">恢复</button>
           </div>
@@ -13050,24 +14603,71 @@ function renderSkillRow(skill, index, suggestion = null) {
   `;
 }
 
+function getFilteredHistoryMessages() {
+  const keyword = String(state.historyKeyword || "").trim().toLowerCase();
+  if (!keyword) return state.historyMessages;
+  return state.historyMessages.filter((message) => {
+    const content = String(message?.content || "").toLowerCase();
+    const sender = String(message?.sender || "").toLowerCase();
+    return content.includes(keyword) || sender.includes(keyword);
+  });
+}
+
+function buildHistoryListBodyHtml(filtered, hasKeyword) {
+  return `
+    <div class="message-load-row history-load-row">
+      <button class="mini-action" type="button" data-action="more-history" ${state.historyHasMore && !state.historyLoading ? "" : "disabled"}>${state.historyLoading ? "加载中..." : state.historyHasMore ? "加载更多" : "没有更多"}</button>
+    </div>
+    ${filtered.length
+      ? filtered.map((message) => renderMessageBubble(message, { compact: true })).join("")
+      : `<p class="empty-state">${hasKeyword ? "没有匹配的会话记录。" : "当前会话暂无聊天记录。"}</p>`}
+  `;
+}
+
 function renderHistoryPanel() {
-  const totalText = state.historyTotal ? `共 ${state.historyTotal} 条` : "";
+  const keyword = String(state.historyKeyword || "").trim();
+  const filtered = getFilteredHistoryMessages();
+  const totalText = keyword
+    ? `匹配 ${filtered.length} / ${state.historyMessages.length} 条`
+    : (state.historyTotal ? `共 ${state.historyTotal} 条` : "");
   const sourceText = state.activeContact?.conversationId ? "会话分页记录" : "联系人历史记录";
   return `
     <section class="tool-section history-section">
       <h3><span>聊天记录</span><button class="mini-action" type="button" data-action="refresh-history">刷新</button></h3>
+      <div class="quick-search">
+        <input data-history-keyword value="${escapeAttr(state.historyKeyword || "")}" placeholder="筛选当前会话聊天记录..." />
+        <button type="button" class="icon-search-button" data-action="clear-history-filter" title="${keyword ? "清空筛选" : "筛选记录"}" aria-label="${keyword ? "清空筛选" : "筛选记录"}">${uiIcon(keyword ? "close" : "search")}</button>
+      </div>
       <div class="history-summary">
         <span>${escapeHtml(sourceText)}</span>
-        <span>${escapeHtml(totalText)}</span>
+        <span data-history-count>${escapeHtml(totalText)}</span>
       </div>
       <div class="history-chat-list" data-history-list>
-        <div class="message-load-row history-load-row">
-          <button class="mini-action" type="button" data-action="more-history" ${state.historyHasMore && !state.historyLoading ? "" : "disabled"}>${state.historyLoading ? "加载中..." : state.historyHasMore ? "加载更多" : "没有更多"}</button>
-        </div>
-        ${state.historyMessages.length ? state.historyMessages.map((message) => renderMessageBubble(message, { compact: true })).join("") : '<p class="empty-state">当前会话暂无聊天记录。</p>'}
+        ${buildHistoryListBodyHtml(filtered, Boolean(keyword))}
       </div>
     </section>
   `;
+}
+
+function refreshHistoryFilteredView() {
+  if (!el.toolContent || state.activeTool !== "history") return;
+  const keyword = String(state.historyKeyword || "").trim();
+  const filtered = getFilteredHistoryMessages();
+  const listEl = el.toolContent.querySelector("[data-history-list]");
+  const countEl = el.toolContent.querySelector("[data-history-count]");
+  const clearBtn = el.toolContent.querySelector('[data-action="clear-history-filter"]');
+  if (listEl) listEl.innerHTML = buildHistoryListBodyHtml(filtered, Boolean(keyword));
+  if (countEl) {
+    countEl.textContent = keyword
+      ? `匹配 ${filtered.length} / ${state.historyMessages.length} 条`
+      : (state.historyTotal ? `共 ${state.historyTotal} 条` : "");
+  }
+  if (clearBtn) {
+    clearBtn.title = keyword ? "清空筛选" : "筛选记录";
+    clearBtn.setAttribute("aria-label", keyword ? "清空筛选" : "筛选记录");
+    clearBtn.innerHTML = uiIcon(keyword ? "close" : "search");
+  }
+  hydrateVisibleLinkCards(el.toolContent);
 }
 
 function bindHistoryAutoLoad() {
@@ -13102,7 +14702,7 @@ function kvEditable(label, value, action) {
       <span class="kv-value kv-editable-value">
         <span>${escapeHtml(display)}</span>
         <button class="kv-edit-button" type="button" data-action="${escapeAttr(action)}" title="修改${escapeAttr(label)}" aria-label="修改${escapeAttr(label)}">
-          <span class="kv-edit-glyph" aria-hidden="true">✎</span>
+          ${uiIcon("edit")}
         </button>
       </span>
     </div>
@@ -13437,7 +15037,7 @@ function orderDeviceLabel(value) {
 function copyButton(value, className = "") {
   const text = String(value ?? "-");
   const extraClass = className ? ` ${escapeAttr(className)}` : "";
-  return `<button class="copy-value${extraClass}" type="button" data-copy="${escapeAttr(text)}" title="点击复制">${escapeHtml(text)}<i class="native-icon bfi-copy" aria-hidden="true"></i></button>`;
+  return `<button class="copy-value${extraClass}" type="button" data-copy="${escapeAttr(text)}" title="点击复制"><span>${escapeHtml(text)}</span>${uiIcon("copy")}</button>`;
 }
 
 function copyMoney(value, className = "money-hot") {
@@ -13456,50 +15056,275 @@ function formatRate(value) {
   return `${number.toFixed(2).replace(/\.?0+$/, "")}%`;
 }
 
+function getAlimamaPillMeta() {
+  const status = state.alimamaBridgeStatus || {};
+  const counts = status.counts || {};
+  const online = Number(counts.onlineCount || 0);
+  const enabled = Number(counts.enabledCount || 0);
+  const slider = Number(counts.sliderCount || 0);
+  if (slider > 0) {
+    return { cls: "is-slider", label: `联盟需滑块(${slider})`, title: "有淘宝联盟账号触发滑块验证，点击查看详情并唤起窗口处理" };
+  }
+  if (online > 0) {
+    return { cls: "is-configured", label: `联盟在线 ${online}/${enabled || online}`, title: "淘宝联盟多账号助手已在线，支持一键跨号查单与丢单诊断" };
+  }
+  if (status.mode && status.mode !== "offline") {
+    return { cls: "", label: "联盟已连", title: "淘宝联盟桥接已就绪" };
+  }
+  return { cls: "", label: "联盟查单", title: "查看淘宝联盟多账号状态、配置助手或跨号查单" };
+}
+
 function renderOrderFilters() {
+  const bridgeConfigured = Boolean(state.operatorBridgeStatus?.configured);
+  const alimamaMeta = getAlimamaPillMeta();
+  const cached = getOrderCacheForContact(state.activeContact);
+  const summary = getActiveAbnormalOrderSummary();
+  const sub = state.orderAbnormalSubFilter || "all";
   return `
     <div class="order-filters">
-      <div class="order-device-tabs" role="group" aria-label="订单接入端">
-        ${ORDER_DEVICE_TYPES.map((item) => `
-          <button class="${Number(state.orderDeviceType) === item.value ? "is-active" : ""}" type="button" data-order-device="${item.value}">
-            ${escapeHtml(item.label)}
+      <div class="order-anomaly-bar">
+        <label class="order-abnormal-toggle ${state.orderAbnormalOnly ? "is-checked" : ""}" title="筛选客户维权/退款/失效/未入账等阻碍提现的异常订单">
+          <input type="checkbox" data-action="toggle-order-abnormal" ${state.orderAbnormalOnly ? "checked" : ""} />
+          <span class="mini-switch-track" aria-hidden="true"></span>
+          <span>显示异常 / 维权</span>
+          ${summary.abnormalCount > 0 ? `<em class="order-abnormal-count">${summary.abnormalCount}</em>` : ""}
+        </label>
+        <div class="order-anomaly-actions">
+          ${state.orderScanning
+            ? `<button class="mini-action danger" type="button" data-action="stop-order-scan">停止</button>`
+            : `<button class="mini-action primary" type="button" data-action="scan-abnormal-orders">${cached ? "重新获取" : "开始获取"}</button>`}
+          <button class="mini-action ghost bridge-pill ${alimamaMeta.cls}" type="button" data-action="open-alimama-bridge-modal" title="${escapeAttr(alimamaMeta.title)}">
+            ${escapeHtml(alimamaMeta.label)}
           </button>
-        `).join("")}
-      </div>
-      <label class="rebate-toggle">
-        <span>隐藏返利信息</span>
-        <input type="checkbox" data-action="toggle-rebate" ${state.hideRebate ? "checked" : ""} />
-      </label>
-      <div class="order-type-grid" role="group" aria-label="订单平台">
-        ${ORDER_TYPES.map((item) => `
-          <button class="${Number(state.orderType) === item.value ? "is-active" : ""}" type="button" data-order-type="${item.value}">
-            ${escapeHtml(item.label)}
+          <button class="mini-action ghost bridge-pill ${bridgeConfigured ? "is-configured" : ""}" type="button" data-action="open-operator-bridge-modal" title="${bridgeConfigured ? "已接入 3.52youzai.com 运营商 Token" : "可选配置 3.52youzai.com 运营商 Token"}">
+            ${bridgeConfigured ? "已接3.52" : "配3.52Token"}
           </button>
-        `).join("")}
+        </div>
       </div>
-      <div class="order-search">
-        <input data-order-keyword value="${escapeAttr(state.orderKeyword)}" placeholder="请输入订单编号" />
-        <button type="button" class="icon-search-button" data-action="search-order" title="搜索订单" aria-label="搜索订单"><i class="native-icon bfi-search" aria-hidden="true"></i></button>
+      ${state.orderAbnormalOnly ? `
+        <div class="order-anomaly-subbar" role="group" aria-label="异常订单子筛选">
+          <button class="filter-chip ${sub === "all" ? "is-active" : ""}" type="button" data-order-anomaly-sub="all">全部异常 (${summary.abnormalCount})</button>
+          <button class="filter-chip ${sub === "rights_only" ? "is-active" : ""}" type="button" data-order-anomaly-sub="rights_only">阻碍提现/维权 (${summary.blockingCount})</button>
+          <button class="filter-chip ${sub === "unaccounted" ? "is-active" : ""}" type="button" data-order-anomaly-sub="unaccounted">未入账/失效 (${summary.unaccountedCount})</button>
+        </div>
+      ` : `
+        <div class="order-device-tabs" role="group" aria-label="订单接入端">
+          ${ORDER_DEVICE_TYPES.map((item) => `
+            <button class="${Number(state.orderDeviceType) === item.value ? "is-active" : ""}" type="button" data-order-device="${item.value}">
+              ${escapeHtml(item.label)}
+            </button>
+          `).join("")}
+        </div>
+        <div class="order-type-grid" role="group" aria-label="订单平台">
+          ${ORDER_TYPES.map((item) => `
+            <button class="${Number(state.orderType) === item.value ? "is-active" : ""}" type="button" data-order-type="${item.value}">
+              ${escapeHtml(item.label)}
+            </button>
+          `).join("")}
+        </div>
+      `}
+      <div class="order-filter-bottom">
+        <div class="order-search">
+          <input data-order-keyword value="${escapeAttr(state.orderKeyword)}" placeholder="${state.orderAbnormalOnly ? "筛选异常订单号/商品名" : "请输入订单编号"}" />
+          <button type="button" class="icon-search-button" data-action="search-order" title="搜索订单" aria-label="搜索订单">${uiIcon("search")}</button>
+        </div>
+        <button class="mini-action ghost" type="button" data-action="search-alimama-order" title="跨全部淘宝联盟账号并发直查当前单号（空输入时拉取近7天联盟订单）" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "联盟查单中..." : "查联盟"}</button>
+        <label class="rebate-toggle">
+          <span>隐藏返利</span>
+          <input type="checkbox" data-action="toggle-rebate" ${state.hideRebate ? "checked" : ""} />
+        </label>
       </div>
     </div>
   `;
 }
 
+function renderOrderLookupNotice() {
+  const notice = state.orderLookupNotice;
+  const aiResult = state.orderLookupAiResult;
+  const aiLoading = Boolean(state.orderLookupAiLoading);
+  const alimamaLookup = state.alimamaLookupResults;
+  const alimamaDiag = state.alimamaDiagnoseResults;
+  const blocks = [];
+
+  if (notice?.text) {
+    const toneClass = notice.tone ? ` is-${escapeAttr(notice.tone)}` : "";
+    const noticeOrderNo = String(notice.orderNo || "").trim();
+    blocks.push(`
+      <div class="order-lookup-notice${toneClass}">
+        <span>${escapeHtml(notice.text)}</span>
+        <div class="order-lookup-notice-actions">
+          ${noticeOrderNo ? `<button class="mini-action" type="button" data-action="lookup-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "查联盟中..." : "跨联盟查单"}</button>` : ""}
+          ${noticeOrderNo ? `<button class="mini-action ghost" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>${state.alimamaDiagnoseLoading ? "诊断中..." : "官方丢单诊断"}</button>` : ""}
+          ${notice.canAiAnalyze ? `<button class="mini-action primary" type="button" data-action="ai-analyze-order" ${aiLoading ? "disabled" : ""}>${aiLoading ? "AI分析中..." : "AI识单分析"}</button>` : ""}
+          <button class="mini-action ghost" type="button" data-action="dismiss-order-notice" title="关闭提示">×</button>
+        </div>
+      </div>
+    `);
+  }
+
+  if (alimamaLookup) {
+    const orders = Array.isArray(alimamaLookup.orders) ? alimamaLookup.orders : [];
+    const perAcc = Array.isArray(alimamaLookup.perAccount) ? alimamaLookup.perAccount : [];
+    const summary = alimamaLookup.summary;
+    const summaryLines = Array.isArray(summary?.lines) ? summary.lines : [];
+    const hasLostLines = Boolean(summary?.diagnosedCount || summary?.noRelationCount || summary?.invalidCount);
+    blocks.push(`
+      <div class="alimama-lookup-card">
+        <div class="order-ai-analysis-head">
+          <strong>淘宝联盟多号直查 · 命中 ${orders.length} 条</strong>
+          <div class="order-lookup-notice-actions">
+            ${hasLostLines ? `<button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="lookup">插入核验图</button>` : ""}
+            ${hasLostLines ? `<button class="mini-action ghost" type="button" data-action="preview-alimama-cert" data-cert-source="lookup">预览核验图</button>` : ""}
+            ${summary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="lookup-plain">填入纯摘要</button>` : ""}
+            ${alimamaLookup.queriedOrderNos?.[0] ? `<button class="mini-action ghost" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(alimamaLookup.queriedOrderNos[0])}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>丢单/无补贴诊断</button>` : ""}
+            <button class="mini-action ghost" type="button" data-action="dismiss-alimama-results">收起</button>
+          </div>
+        </div>
+        ${summaryLines.length ? `
+          <div class="alimama-summary-lines">
+            ${summaryLines.map((line) => {
+              const cls = line.state === "found" ? "is-found" : (line.state === "lost_reason" ? "is-reason" : (line.state === "invalid" ? "is-invalid" : "is-empty"));
+              const canCertLine = line.state !== "found";
+              return `
+                <div class="alimama-summary-line ${cls}">
+                  <span>${escapeHtml(line.plainLine)}</span>
+                  <div class="order-lookup-notice-actions">
+                    ${line.accountLabel ? `<span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>` : ""}
+                    ${canCertLine ? `<button class="mini-action ghost" type="button" data-action="insert-alimama-cert" data-cert-source="lookup" data-order-no="${escapeAttr(line.orderNo)}">核验图</button>` : ""}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : ""}
+        ${perAcc.length ? `<div class="alimama-acc-summary">${perAcc.map((item) => `<span class="alimama-acc-chip ${item.hitCount > 0 ? "is-hit" : ""}">${escapeHtml(item.label || item.mmNick || item.accountId)}: ${item.status === "online" ? `命中 ${item.hitCount}` : escapeHtml(item.error || item.status)}</span>`).join("")}</div>` : ""}
+        ${orders.length ? orders.slice(0, 8).map((o, idx) => `
+          <div class="alimama-hit-row">
+            <div class="alimama-hit-head">
+              <span class="order-platform-tag">${escapeHtml(o.accountLabel || o.mmNick || "联盟账号")}</span>
+              <strong>${escapeHtml(o.status || "未知")}</strong>
+              <span class="muted">单号 ${escapeHtml(o.orderNo)}</span>
+              <button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-idx="${idx}" style="margin-left:auto;">填入话术</button>
+            </div>
+            <div class="alimama-hit-title">${escapeHtml(o.title || "无商品标题")}</div>
+            <div class="alimama-hit-meta">实付 ¥${Number(o.amount || 0).toFixed(2)} · 预估佣金 ¥${Number(o.income || 0).toFixed(2)} (${Number(o.commissionRate || 0)}%) · 补贴 ¥${Number(o.subsidyFee || 0).toFixed(2)}${o.siteName ? ` · 推广位 ${escapeHtml(o.siteName)}/${escapeHtml(o.adzoneName || "")}` : ""}</div>
+          </div>
+        `).join("") : (!summaryLines.length ? `<div class="muted">所有在线联盟账号均未检索到该订单，可点击右上角“丢单/无补贴诊断”向淘宝联盟官方助手核实。</div>` : "")}
+      </div>
+    `);
+  }
+
+  if (alimamaDiag) {
+    const diagList = Array.isArray(alimamaDiag.results) ? alimamaDiag.results : [];
+    const diagSummary = alimamaDiag.summary;
+    const diagLines = Array.isArray(diagSummary?.lines) ? diagSummary.lines : [];
+    blocks.push(`
+      <div class="alimama-lookup-card">
+        <div class="order-ai-analysis-head">
+          <strong>联盟官方查单助手诊断 · ${escapeHtml(alimamaDiag.orderNo || "")}</strong>
+          <div class="order-lookup-notice-actions">
+            <button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="diag">插入核验图</button>
+            <button class="mini-action ghost" type="button" data-action="preview-alimama-cert" data-cert-source="diag">预览核验图</button>
+            ${diagSummary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="diag-plain">填入纯摘要</button>` : ""}
+            <button class="mini-action ghost" type="button" data-action="dismiss-alimama-results">收起</button>
+          </div>
+        </div>
+        ${diagLines.length ? `
+          <div class="alimama-summary-lines">
+            ${diagLines.map((line) => `
+              <div class="alimama-summary-line ${line.state === "diagnosed" ? "is-reason" : "is-empty"}">
+                <span>${escapeHtml(line.plainLine)}</span>
+                ${line.accountLabel ? `<span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>` : ""}
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+        ${diagList.map((d, idx) => `
+          <div class="alimama-hit-row ${d.hasRelation ? "is-hit" : ""}">
+            <div class="alimama-hit-head">
+              <span class="order-platform-tag">${escapeHtml(d.label || d.mmNick || d.accountId)}</span>
+              <strong>${d.hasRelation ? "归属命中" : (d.error ? "异常" : "无推广关系")}</strong>
+              <div class="order-lookup-notice-actions" style="margin-left:auto;">
+                ${!d.error && (d.conclusion || d.rawText) ? `<button class="mini-action ghost" type="button" data-action="insert-alimama-cert" data-cert-source="diag-item" data-diag-idx="${idx}">插入核验图</button>` : ""}
+                ${d.conclusion ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-diag-idx="${idx}">填入诊断话术</button>` : ""}
+              </div>
+            </div>
+            <div class="alimama-hit-meta" style="white-space:pre-wrap;">${escapeHtml(d.error || d.conclusion || d.rawText || "无返回")}</div>
+          </div>
+        `).join("")}
+      </div>
+    `);
+  }
+
+  if (aiResult) {
+    blocks.push(`
+      <div class="order-ai-analysis-card">
+        <div class="order-ai-analysis-head">
+          <strong>AI 识单分析${aiResult.platformLabel ? ` · ${escapeHtml(aiResult.platformLabel)}` : ""}</strong>
+          <button class="mini-action ghost" type="button" data-action="dismiss-order-notice">收起</button>
+        </div>
+        <div>${escapeHtml(aiResult.summary || aiResult.reason || "")}</div>
+        ${aiResult.matchedOrderNo || aiResult.platformKey ? `
+          <div class="order-lookup-notice-actions">
+            <button class="mini-action primary" type="button" data-action="apply-ai-order-lookup">按 AI 结果定位查单</button>
+          </div>
+        ` : ""}
+      </div>
+    `);
+  }
+
+  return blocks.join("");
+}
+
 function renderOrders() {
+  const noticeHtml = renderOrderLookupNotice();
+  if (state.orderAbnormalOnly) {
+    const cached = getOrderCacheForContact(state.activeContact);
+    const summary = getActiveAbnormalOrderSummary();
+    const list = getDisplayedOrderList();
+    const statusBanner = state.orderScanning
+      ? `<div class="order-scan-banner is-scanning"><strong>正在扫描</strong><span>${escapeHtml(state.orderScanProgress || "正在扫描多平台订单...")}</span></div>`
+      : cached
+        ? `<div class="order-scan-banner"><span>已扫描 <b>${summary.totalScanned}</b> 笔订单 · 发现异常 <b>${summary.abnormalCount}</b> 笔（阻碍提现 <b>${summary.blockingCount}</b> 笔）</span><em>${escapeHtml(formatShortDateTime(cached.scannedAt))}</em></div>`
+        : state.orders.length
+          ? `<div class="order-scan-banner"><span>已先按当前已加载订单筛选；点击上方“开始获取”可跨平台深度排查。</span></div>`
+          : "";
+
+    if (!list.length) {
+      return `
+        ${noticeHtml}
+        ${statusBanner}
+        <div class="tool-section-body">
+          <p class="empty-state">${state.orderScanning ? "正在排查维权/退款与未入账订单，命中后会立即显示..." : "暂未发现命中的维权、退款或未入账异常订单；可点击“开始获取”全平台扫描或接入 3.52youzai Token。"}</p>
+        </div>
+      `;
+    }
+
+    return `
+      ${noticeHtml}
+      ${statusBanner}
+      <div class="order-list">
+        ${list.map(renderOrderCard).join("")}
+      </div>
+    `;
+  }
+
   const totalText = state.orderTotal ? `共 ${state.orderTotal} 条` : "无订单";
   if (!state.orders.length) {
     return `
+      ${noticeHtml}
       <div class="order-summary">
         <span>${escapeHtml(orderDeviceLabel(state.orderDeviceType))} / ${escapeHtml(orderTypeLabel(state.orderType))}</span>
         <span>${escapeHtml(totalText)}</span>
       </div>
       <div class="tool-section-body">
-        <p class="empty-state">当前筛选没有返回订单数据。</p>
+        <p class="empty-state">当前筛选没有返回订单数据；可勾选“显示异常 / 维权”自动跨通道扫描。</p>
       </div>
     `;
   }
 
   return `
+    ${noticeHtml}
     <div class="order-summary">
       <span>${escapeHtml(orderDeviceLabel(state.orderDeviceType))} / ${escapeHtml(orderTypeLabel(state.orderType))}</span>
       <span>${escapeHtml(totalText)}</span>
@@ -13519,12 +15344,44 @@ function hasNextOrderPage() {
   return state.orders.length >= 10 && (!state.orderTotal || state.orderPage * 10 < state.orderTotal);
 }
 
+function getOrderExplainKey(order = {}) {
+  return `${String(order.parentOrderNo || order.orderNo || "").trim()}::${String(order.childOrderNo || "").trim()}`;
+}
+
 function renderOrderCard(order) {
   const title = order.title || "接口未返回商品标题";
+  const anomaly = order.anomaly || (window.YouChatOrderAnomaly ? window.YouChatOrderAnomaly.classifyOrderAbnormality(order) : { abnormal: false });
+  const lifecycle = window.YouChatOrderMatcher?.classifyOrderLifecycle?.(order) || null;
+  const orderKey = getOrderExplainKey(order);
+  const platformName = order.platformName || "订单";
+  const highlightTarget = normalizeOrderNo(state.highlightedOrderNo || "");
+  const isHighlighted = Boolean(
+    highlightTarget
+    && [order.orderNo, order.parentOrderNo, order.childOrderNo].some((val) => {
+      const clean = normalizeOrderNo(val);
+      return clean && (clean === highlightTarget || clean.includes(highlightTarget) || highlightTarget.includes(clean));
+    })
+  );
   return `
-    <article class="order-card">
+    <article class="order-card ${anomaly.abnormal ? `is-abnormal is-abnormal-${escapeAttr(anomaly.severity || "notice")}` : ""}${isHighlighted ? " is-lookup-highlight" : ""}">
+      ${anomaly.abnormal ? `
+        <div class="order-anomaly-banner is-${escapeAttr(anomaly.severity || "notice")}">
+          <div class="order-anomaly-tags">
+            <span class="order-anomaly-badge">${escapeHtml(anomaly.badgeLabel)}</span>
+            <span class="order-platform-tag">${escapeHtml(platformName)}</span>
+            ${order.ym ? `<span class="order-month-tag">${escapeHtml(order.ym)}</span>` : ""}
+          </div>
+          <button class="mini-action primary" type="button" data-order-explain="${escapeAttr(orderKey)}">填入解释话术</button>
+        </div>
+      ` : lifecycle ? `
+        <div class="order-anomaly-tags" style="margin-bottom:6px;">
+          <span class="order-lifecycle-pill is-tone-${escapeAttr(lifecycle.tone || "info")}">${escapeHtml(lifecycle.label)}</span>
+          <span class="order-platform-tag">${escapeHtml(platformName)}</span>
+          ${order.ym ? `<span class="order-month-tag">${escapeHtml(order.ym)}</span>` : ""}
+        </div>
+      ` : ""}
       <div class="order-row">
-        ${order.imageUrl ? `<img class="order-image" src="${escapeAttr(getDisplayMediaUrl(order.imageUrl))}" alt="">` : `<span class="order-image order-image-fallback">${escapeHtml(order.platformName.slice(0, 1))}</span>`}
+        ${order.imageUrl ? `<img class="order-image" src="${escapeAttr(getDisplayMediaUrl(order.imageUrl))}" alt="">` : `<span class="order-image order-image-fallback">${escapeHtml(platformName.slice(0, 1))}</span>`}
         <div class="order-main">
           <h4 title="${escapeAttr(title)}">${escapeHtml(title)}</h4>
           <p class="order-pay">付款金额：${copyMoney(order.amount, "money-pay")}</p>
@@ -13533,6 +15390,7 @@ function renderOrderCard(order) {
             <span>订单状态：</span><span>${escapeHtml(order.status)}</span>
             <span>创建时间：</span><span>${escapeHtml(order.createdAt || "-")}</span>
             <span>付款时间：</span><span>${escapeHtml(order.paidAt || "-")}</span>
+            ${order.flowAt ? `<span>结算/售后：</span><span>${escapeHtml(order.flowAt)}</span>` : ""}
           </div>
           ${state.hideRebate ? "" : `
             <div class="rebate-info">
@@ -13542,6 +15400,13 @@ function renderOrderCard(order) {
               <span>利润：${copyMoney(order.profit, "money-profit")}</span>
             </div>
           `}
+          <div class="order-card-foot">
+            ${anomaly.abnormal ? `<small class="order-anomaly-reason">${escapeHtml(anomaly.reason)}</small>` : `<span>${escapeHtml(platformName)}</span>`}
+            <div class="order-card-foot-btns">
+              ${order.detailLink ? `<a class="mini-action ghost" href="${escapeAttr(order.detailLink)}" target="_blank" rel="noopener noreferrer">详情</a>` : ""}
+              ${!anomaly.abnormal ? `<button class="mini-action ghost" type="button" data-order-explain="${escapeAttr(orderKey)}">引用订单</button>` : ""}
+            </div>
+          </div>
         </div>
       </div>
     </article>
@@ -13607,27 +15472,54 @@ function handleToolClick(event) {
 
   const quickSendTarget = event.target.closest("[data-quick-send]");
   if (quickSendTarget) {
-    setReplyTextContent(escapeHtml(quickSendTarget.dataset.quickSend || ""));
+    setReplyTextContent(escapeHtml(quickSendTarget.dataset.quickSend || "").replace(/\r?\n/g, "<br>"));
+    updateComposerStatus();
+    if (isMobileWorkbench()) setMobilePanel("chat");
     sendText();
     return;
   }
 
   const quickFillTarget = event.target.closest("[data-quick-fill]");
   if (quickFillTarget) {
-    setReplyTextContent(escapeHtml(quickFillTarget.dataset.quickFill || ""));
+    setReplyTextContent(escapeHtml(quickFillTarget.dataset.quickFill || "").replace(/\r?\n/g, "<br>"));
+    updateComposerStatus();
+    if (isMobileWorkbench()) setMobilePanel("chat");
     el.replyText.focus();
+    return;
+  }
+
+  const quickEditTarget = event.target.closest("[data-quick-edit]");
+  if (quickEditTarget) {
+    const faq = state.faqs.find((item) => String(item.id) === String(quickEditTarget.dataset.quickEdit));
+    if (faq) showEditFaqModal(faq);
+    return;
+  }
+
+  const campaignFilterTarget = event.target.closest("[data-campaign-filter]");
+  if (campaignFilterTarget) {
+    state.campaignStatusFilter = campaignFilterTarget.dataset.campaignFilter || "actionable";
+    rerenderSkillPanelPreservingScroll();
     return;
   }
 
   const skillApplyTarget = event.target.closest("[data-skill-apply]");
   if (skillApplyTarget) {
     applySkillById(skillApplyTarget.dataset.skillApply);
+    if (isMobileWorkbench()) setMobilePanel("chat");
     return;
   }
 
   const skillSendTarget = event.target.closest("[data-skill-send]");
   if (skillSendTarget) {
+    if (isMobileWorkbench()) setMobilePanel("chat");
     sendSkillById(skillSendTarget.dataset.skillSend);
+    return;
+  }
+
+  const skillEditTarget = event.target.closest("[data-skill-edit]");
+  if (skillEditTarget) {
+    const targetSkill = state.replySkills.find((item) => String(item.id) === String(skillEditTarget.dataset.skillEdit));
+    if (targetSkill) showSaveSkillModal(targetSkill);
     return;
   }
 
@@ -13654,7 +15546,21 @@ function handleToolClick(event) {
 
   const skillCategoryTarget = event.target.closest("[data-skill-category]");
   if (skillCategoryTarget) {
-    state.skillCategory = skillCategoryTarget.dataset.skillCategory || SKILL_CATEGORY_CURRENT;
+    state.skillCategory = skillCategoryTarget.dataset.skillCategory || SKILL_CATEGORY_ALL;
+    renderToolContent();
+    return;
+  }
+
+  const explainTarget = event.target.closest("[data-order-explain]");
+  if (explainTarget) {
+    fillAbnormalOrderReply(explainTarget.dataset.orderExplain || "");
+    return;
+  }
+
+  const anomalySubTarget = event.target.closest("[data-order-anomaly-sub]");
+  if (anomalySubTarget) {
+    updateOrderKeyword();
+    state.orderAbnormalSubFilter = anomalySubTarget.dataset.orderAnomalySub || "all";
     renderToolContent();
     return;
   }
@@ -13679,8 +15585,12 @@ function handleToolClick(event) {
   if (!actionTarget) return;
 
   const action = actionTarget.dataset.action;
-  if (action === "refresh-user") {
+  if (action === "open-abnormal-orders") {
+    openAbnormalOrdersView();
+  } else if (action === "refresh-user") {
     loadContactInfo();
+  } else if (action === "refresh-robot-info") {
+    refreshActiveRobotInfo();
   } else if (action === "edit-user-type") {
     showUserTypeModal();
   } else if (action === "edit-member-tags") {
@@ -13702,10 +15612,79 @@ function handleToolClick(event) {
     loadFaq();
   } else if (action === "refresh-order") {
     updateOrderKeyword();
-    loadOrders(state.orderPage);
+    if (state.orderAbnormalOnly) {
+      scanCustomerAbnormalOrders({ force: true });
+    } else {
+      loadOrders(state.orderPage);
+    }
   } else if (action === "search-order") {
     updateOrderKeyword();
-    loadOrders(1);
+    if (state.orderAbnormalOnly) {
+      renderToolContent();
+    } else {
+      loadOrders(1);
+    }
+  } else if (action === "toggle-order-abnormal") {
+    state.orderAbnormalOnly = Boolean(actionTarget.checked);
+    renderToolContent();
+    if (state.orderAbnormalOnly) {
+      if (!getOrderCacheForContact(state.activeContact) && getContactUserName(state.activeContact)) {
+        scanCustomerAbnormalOrders({ auto: true });
+      }
+    } else {
+      stopOrderScan({ silent: true });
+      if (!state.orders.length && getContactUserName(state.activeContact)) {
+        loadOrders(1);
+      }
+    }
+  } else if (action === "scan-abnormal-orders") {
+    state.orderAbnormalOnly = true;
+    scanCustomerAbnormalOrders({ force: true });
+  } else if (action === "stop-order-scan") {
+    stopOrderScan();
+  } else if (action === "export-orders-csv") {
+    exportCurrentOrdersCsv();
+  } else if (action === "open-operator-bridge-modal") {
+    showOperatorBridgeModal();
+  } else if (action === "open-alimama-bridge-modal") {
+    showAlimamaBridgeModal();
+  } else if (action === "search-alimama-order") {
+    updateOrderKeyword();
+    runAlimamaOrderLookup(state.orderKeyword);
+  } else if (action === "lookup-alimama-order") {
+    runAlimamaOrderLookup(actionTarget.dataset.orderNo || state.orderKeyword);
+  } else if (action === "diagnose-alimama-order") {
+    runAlimamaOrderDiagnose(actionTarget.dataset.orderNo || state.orderKeyword);
+  } else if (action === "fill-alimama-reply") {
+    fillAlimamaResultReply(actionTarget.dataset);
+  } else if (action === "insert-alimama-cert") {
+    insertAlimamaCertIntoComposer(actionTarget.dataset);
+  } else if (action === "preview-alimama-cert") {
+    previewAlimamaCertModal(actionTarget.dataset);
+  } else if (action === "dismiss-alimama-results") {
+    state.alimamaLookupResults = null;
+    state.alimamaDiagnoseResults = null;
+    renderToolContent();
+  } else if (action === "dismiss-order-notice") {
+    state.orderLookupNotice = null;
+    state.orderLookupAiResult = null;
+    renderToolContent();
+  } else if (action === "ai-analyze-order") {
+    runAiOrderDisambiguation(state.orderLookupNotice || {});
+  } else if (action === "apply-ai-order-lookup") {
+    const aiRes = state.orderLookupAiResult;
+    if (aiRes) {
+      if (aiRes.matchedOrderNo) {
+        lookupOrderNumberInPanel(aiRes.matchedOrderNo, {
+          explicitPlatformKey: aiRes.platformKey || ""
+        });
+      } else if (aiRes.platformKey && window.YouChatOrderMatcher?.PLATFORM_KEY_TO_ORDER_TYPE?.[aiRes.platformKey] !== undefined) {
+        state.orderType = window.YouChatOrderMatcher.PLATFORM_KEY_TO_ORDER_TYPE[aiRes.platformKey];
+        state.orderAbnormalOnly = false;
+        state.orderKeyword = aiRes.searchKeyword || "";
+        loadOrders(1);
+      }
+    }
   } else if (action === "toggle-rebate") {
     state.hideRebate = actionTarget.checked;
     renderToolContent();
@@ -13725,11 +15704,25 @@ function handleToolClick(event) {
     if (state.historyHasMore) loadHistoryMessages(state.historyPage + 1, "append");
   } else if (action === "refresh-skills") {
     loadReplySkills();
+  } else if (action === "new-skill") {
+    showSaveSkillModal();
+  } else if (action === "cleanup-skills") {
+    cleanupReplySkillsServer();
+  } else if (action === "open-training-center") {
+    window.open("/skill-training.html", "_blank", "noopener,noreferrer");
   } else if (action === "trim-skill-learning") {
     trimSkillLearningNoise();
   } else if (action === "search-skills") {
     updateSkillKeyword();
     renderToolContent();
+  } else if (action === "clear-history-filter") {
+    state.historyKeyword = "";
+    const input = el.toolContent.querySelector("[data-history-keyword]");
+    if (input) {
+      input.value = "";
+      input.focus();
+    }
+    refreshHistoryFilteredView();
   } else if (action === "toggle-skill-auto") {
     state.skillAutoReply = actionTarget.checked;
     localStorage.setItem("youchat.skill.autoReply", String(state.skillAutoReply));
@@ -13738,10 +15731,19 @@ function handleToolClick(event) {
     state.skillAutoLearn = actionTarget.checked;
     localStorage.setItem("youchat.skill.autoLearn", String(state.skillAutoLearn));
     renderToolContent();
+  } else if (action === "toggle-campaign-global") {
+    saveCampaignSkillSettings({ globalEnabled: actionTarget.checked });
   } else if (action === "toggle-campaign-enabled") {
     saveCampaignSkillSettings({ enabled: actionTarget.checked });
   } else if (action === "toggle-campaign-auto") {
     saveCampaignSkillSettings({ autoSend: actionTarget.checked });
+  } else if (action === "toggle-campaign-config") {
+    state.campaignConfigOpen = !state.campaignConfigOpen;
+    rerenderSkillPanelPreservingScroll();
+  } else if (action === "save-campaign-config") {
+    saveCampaignConfigFromPanel();
+  } else if (action === "ignore-all-campaign") {
+    ignoreAllCampaignFindings();
   } else if (action === "scan-campaign-current") {
     runCampaignSkillScan("current");
   } else if (action === "scan-campaign-recent") {
@@ -13761,11 +15763,19 @@ function handleToolClick(event) {
   }
 }
 
+function handleToolInput(event) {
+  if (event.target.matches("[data-history-keyword]")) {
+    state.historyKeyword = event.target.value || "";
+    refreshHistoryFilteredView();
+  }
+}
+
 function handleToolKeydown(event) {
   if (event.key !== "Enter") return;
   if (event.target.matches("[data-order-keyword]")) {
     updateOrderKeyword();
-    loadOrders(1);
+    if (state.orderAbnormalOnly) renderToolContent();
+    else loadOrders(1);
   }
   if (event.target.matches("[data-faq-keyword]")) {
     updateFaqKeyword();
@@ -13775,6 +15785,10 @@ function handleToolKeydown(event) {
   if (event.target.matches("[data-skill-keyword]")) {
     updateSkillKeyword();
     renderToolContent();
+  }
+  if (event.target.matches("[data-history-keyword]")) {
+    state.historyKeyword = event.target.value || "";
+    refreshHistoryFilteredView();
   }
 }
 
@@ -14024,7 +16038,7 @@ async function optimizeSkillById(id) {
     const replies = await requestAiChatReplies({
       temperature: Math.min(0.95, Number(state.aiTemperature || 0.35) + 0.18),
       systemLines: [
-        "你是客服 skill 话术优化助手。根据客服给出的 skill 话术、补充意图、真实聊天上下文和图片数量，输出 1 到 3 条更适合当前会话的中文候选回复。",
+        "你是客服话术优化助手。根据客服给出的标准话术、补充意图、真实聊天上下文和图片数量，输出 1 到 3 条更适合当前会话的中文候选回复。",
         "只优化文字，不处理图片，不把图片内容编造成事实。",
         "不要编造订单、返利、余额、用户编号或后台状态。",
         "如果事实不足，保留核实口径，不要假装已经查到。",
@@ -14032,10 +16046,10 @@ async function optimizeSkillById(id) {
         "候选要可直接发给客户，短、清楚、有人工客服感，不要输出分析过程。"
       ],
       userContent: [
-        `skill 标题：${skill.title || "未命名 skill"}`,
-        `skill 关键词：${(skill.keywords || []).join("、") || "-"}`,
+        `话术标题：${skill.title || "未命名话术"}`,
+        `话术关键词：${(skill.keywords || []).join("、") || "-"}`,
         "",
-        "原 skill 话术：",
+        "原话术：",
         skillText,
         "",
         "客服补充意图或准备发送的文字：",
@@ -14054,8 +16068,8 @@ async function optimizeSkillById(id) {
     const fallbackSuggestions = replies.length >= 2 ? replies : buildLocalSuggestionVariants(replies[0] || skillText);
     appendAiSuggestions(fallbackSuggestions.map((reply, index) => ({
       type: "optimize",
-      title: `skill 优化助手PLACEHOLDER_KEEP${index ? ` ${index + 1}` : ""}`,
-      label: `skill 优化助手PLACEHOLDER_KEEP · ${tone.name}`,
+      title: `话术优化${index ? ` ${index + 1}` : ""}`,
+      label: `话术优化 · ${tone.name}`,
       skillId: skill.id,
       content: reply,
       steps: [{ type: "text", content: reply }],
@@ -14063,17 +16077,32 @@ async function optimizeSkillById(id) {
     })).slice(0, 3), { silent: true });
     toast("已按当前输入和图片生成技能优化候选。");
   } catch (error) {
-    toast(`skill 优化助手PLACEHOLDER_KEEP失败：${error.message}`, true);
+    toast(`话术优化失败：${error.message}`, true);
   } finally {
     state.aiGenerating = false;
     updateAiButtonState();
   }
 }
 
-async function copyToClipboard(text) {
+const COPY_FLASH_TIMERS = new WeakMap();
+
+function flashCopyFeedback(triggerEl) {
+  if (!triggerEl || !triggerEl.classList) return;
+  triggerEl.classList.add("is-copied");
+  const prevTimer = COPY_FLASH_TIMERS.get(triggerEl);
+  if (prevTimer) window.clearTimeout(prevTimer);
+  const timer = window.setTimeout(() => {
+    triggerEl.classList.remove("is-copied");
+    COPY_FLASH_TIMERS.delete(triggerEl);
+  }, 1200);
+  COPY_FLASH_TIMERS.set(triggerEl, timer);
+}
+
+async function copyToClipboard(text, triggerEl = null) {
   if (!text || text === "-") return;
   try {
     await navigator.clipboard.writeText(text);
+    flashCopyFeedback(triggerEl);
     toast(`已复制：${text}`);
   } catch {
     const input = document.createElement("textarea");
@@ -14084,6 +16113,7 @@ async function copyToClipboard(text) {
     input.select();
     document.execCommand("copy");
     input.remove();
+    flashCopyFeedback(triggerEl);
     toast(`已复制：${text}`);
   }
 }
@@ -14624,6 +16654,15 @@ function log(title, payload) {
 }
 
 function toast(message, danger = false) {
+  if (!el.toastHost) return;
+  if (!danger) {
+    el.toastHost.querySelectorAll(".toast:not(.error):not(.danger)").forEach((existing) => existing.remove());
+  } else {
+    const errors = [...el.toastHost.querySelectorAll(".toast.error, .toast.danger")];
+    while (errors.length >= 2) {
+      errors.shift()?.remove();
+    }
+  }
   const node = document.createElement("div");
   node.className = `toast${danger ? " error" : ""}`;
   node.textContent = message;
@@ -14633,7 +16672,7 @@ function toast(message, danger = false) {
   node.style.cursor = "pointer";
   node.addEventListener("click", () => node.remove());
   el.toastHost.appendChild(node);
-  setTimeout(() => node.remove(), danger ? 6000 : 3600);
+  setTimeout(() => node.remove(), danger ? 6000 : 3200);
 }
 
 function escapeHtml(value) {
@@ -14651,181 +16690,2732 @@ function escapeAttr(value) {
 
 document.addEventListener("DOMContentLoaded", boot);
 
-function getLearnedSkillPromptContext() {
-  const currentMatch = buildSkillSuggestion();
-  const ranked = [...state.replySkills]
-    .filter((skill) => skill.enabled !== false && !skill.noReply)
-    .sort((a, b) => buildSkillGroupScore(b, currentMatch) - buildSkillGroupScore(a, currentMatch))
-    .slice(0, 6);
-  if (!ranked.length) return "none";
-  return ranked.map((skill) => {
-    const overrides = Array.isArray(skill.manualOverrides) ? skill.manualOverrides.slice(0, 2) : [];
-    const learnedText = overrides
-      .map((item) => String(item.reply || "").trim())
-      .filter(Boolean)
-      .join(" / ");
-    return `- ${skill.title}: ${learnedText || getSkillText(skill).slice(0, 160)}`;
-  }).join("\n");
+
+/* ================= Refactored Helpers (Preserved Outside VM Anchors) ================= */
+
+const BUILTIN_SERVER_PRESETS = [
+  { label: "主客服台 (192.168.9.83:18080)", account: "Boom666", host: "192.168.9.83", port: "18080" },
+  { label: "副客服台 (192.168.9.83:18082)", account: "Boom666", host: "192.168.9.83", port: "18082" },
+  { label: "本地后端 (127.0.0.1:8080)", account: "Boom666", host: "127.0.0.1", port: "8080" }
+];
+
+function saveRecentAccountPreset() {
+  if (!state.remember || !state.account) return;
+  try {
+    const parsed = parseApiBase(state.apiBase);
+    const host = parsed.isFull ? parsed.address : (parsed.host || "192.168.9.83");
+    const port = parsed.isFull ? "" : (parsed.port || "18080");
+    const raw = JSON.parse(localStorage.getItem("youchat.savedAccounts") || "[]");
+    const list = Array.isArray(raw) ? raw : [];
+    const next = [
+      { label: `${state.account} @ ${host}${port ? `:${port}` : ""}`, account: state.account, host, port },
+      ...list.filter((item) => !(item.account === state.account && item.host === host && String(item.port || "") === String(port || "")))
+    ].slice(0, 6);
+    localStorage.setItem("youchat.savedAccounts", JSON.stringify(next));
+  } catch {
+    // Ignore storage error.
+  }
 }
 
-function buildAiConversationContextWithReferences(context, skillSuggestion = null) {
-  return [
-    context,
-    "",
-    skillSuggestion && !skillSuggestion.noReply
-      ? `Matched skill: ${(skillSuggestion.title || "skill")} | ${formatSuggestionText(skillSuggestion)}`
-      : "Matched skill: none",
-    "",
-    "Learned manual reply patterns:",
-    getLearnedSkillPromptContext(),
-    "",
-    "Quick reply references:",
-    getFaqPromptContext()
-  ].join("\n");
+function renderAccountPresetsMenu() {
+  if (!el.accountPresetsMenu) return;
+  let saved = [];
+  try {
+    const raw = JSON.parse(localStorage.getItem("youchat.savedAccounts") || "[]");
+    if (Array.isArray(raw)) saved = raw;
+  } catch {
+    saved = [];
+  }
+  const items = [...saved, ...BUILTIN_SERVER_PRESETS];
+  el.accountPresetsMenu.innerHTML = items.map((item, idx) => `
+    <button type="button" role="menuitem" data-preset-host="${escapeAttr(item.host)}" data-preset-port="${escapeAttr(item.port || "")}" data-preset-account="${escapeAttr(item.account)}">
+      <strong>${escapeHtml(item.label || item.account)}</strong>
+      <span>${escapeHtml(item.host)}${item.port ? `:${escapeHtml(item.port)}` : ""}</span>
+    </button>
+  `).join("");
 }
 
-function mergeAiSuggestions(skillSuggestion, aiReplies = []) {
-  const merged = [];
-  const seen = new Set();
-  const push = (suggestion) => {
-    if (!suggestion) return;
-    const normalized = normalizeSuggestion(suggestion);
-    const key = buildSuggestionFingerprint(normalized)
-      || normalizeForMatch(getSuggestionTextForComposer(normalized) || formatSuggestionText(normalized));
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    merged.push(normalized);
-  };
+function toggleAccountPresetsMenu(event) {
+  event?.stopPropagation();
+  if (!el.accountPresetsMenu) return;
+  const hidden = el.accountPresetsMenu.classList.contains("is-hidden");
+  if (hidden) {
+    renderAccountPresetsMenu();
+    el.accountPresetsMenu.classList.remove("is-hidden");
+  } else {
+    closeAccountPresetsMenu();
+  }
+}
 
-  if (skillSuggestion && !skillSuggestion.noReply) push(skillSuggestion);
+function closeAccountPresetsMenu() {
+  el.accountPresetsMenu?.classList.add("is-hidden");
+}
 
-  state.faqs.slice(0, 2).forEach((faq, index) => {
-    const normalizedFaq = normalizeFaq(faq, index);
-    const content = String(normalizedFaq?.content || "").trim();
-    if (!content) return;
-    push({
-      type: "quick",
-      title: normalizedFaq.title || "Quick Reply",
-      content,
-      steps: [{ type: "text", content }]
-    });
+function closeAccountPresetsMenuOnOutside(event) {
+  if (!el.accountPresetsMenu || el.accountPresetsMenu.classList.contains("is-hidden")) return;
+  if (el.accountPresetsMenu.contains(event.target) || el.accountPresetBtn?.contains(event.target)) return;
+  closeAccountPresetsMenu();
+}
+
+function handleAccountPresetPick(event) {
+  const btn = event.target.closest("[data-preset-host]");
+  if (!btn) return;
+  if (el.username && btn.dataset.presetAccount) el.username.value = btn.dataset.presetAccount;
+  if (el.serverAddress && btn.dataset.presetHost) el.serverAddress.value = btn.dataset.presetHost;
+  if (el.serverPort) el.serverPort.value = btn.dataset.presetPort || "";
+  closeAccountPresetsMenu();
+  toast(`已填入节点 ${btn.dataset.presetHost}${btn.dataset.presetPort ? `:${btn.dataset.presetPort}` : ""}`);
+}
+
+function connectRealtimeEventStream() {
+  if (!eventStream) return;
+  const accountId = getSignalRAccountId();
+  if (!accountId) return;
+  eventStream.connect({
+    apiBase: state.apiBase,
+    accountId,
+    onStatusChange: (status) => {
+      state.sseConnected = status === "open";
+      if (status === "reconnecting" && window.location.protocol !== "https:" && state.serverSignalRStatus !== "connected") {
+        ensureSignalRConnection().catch(() => {});
+      }
+    },
+    onEvent: handleRealtimeEvent
   });
-
-  aiReplies.forEach((reply, index) => {
-    const text = String(reply || "").trim();
-    if (!text) return;
-    push({
-      type: "ai",
-      title: index === 0 ? "AI Suggestion" : `AI Suggestion ${index + 1}`,
-      content: text,
-      steps: [{ type: "text", content: text }]
-    });
-  });
-
-  return merged.slice(0, 3);
 }
 
-async function requestAiRelaySuggestions(options = {}) {
-  const silent = Boolean(options.silent);
-  if (!state.aiEnabled) {
-    if (!silent) toast("AI recommendation is disabled.", true);
+function handleRealtimeEvent(eventName, data = {}) {
+  if (eventName === "connected") {
+    state.sseConnected = true;
+    if (Array.isArray(data.devices)) {
+      state.sessionDevices = data.devices;
+      updateConnectionState(false);
+    }
+    syncFocusWatermarksFromServer();
     return;
   }
-  if (!hasUsableAiKey()) {
-    if (!silent) {
-      showAiSettings();
-      toast("Please fill in the AI API key first.", true);
+  if (eventName === "session_devices") {
+    state.sessionDevices = Array.isArray(data.devices) ? data.devices : [];
+    updateConnectionState(false);
+    if (state.activeModal?.type === "session-devices") renderActiveModalBody();
+    return;
+  }
+  if (eventName === "focus_watermark") {
+    const myId = window.YouChatDesktopBridge?.getClientId?.() || "";
+    if (data.byClientId && String(data.byClientId) === String(myId)) return;
+    const myAccountKey = getFocusWatermarkAccountKey();
+    if (data.accountId && String(data.accountId) !== String(myAccountKey)) return;
+    const merged = focusNavigator?.mergeWatermark?.(data.contactId, data.watermark);
+    if (merged?.changed) {
+      persistFocusWatermarksToLocalStorage();
+      if (state.activeContact && String(getContactId(state.activeContact)) === String(data.contactId)) {
+        applyFocusHandledStateToDom();
+      }
     }
     return;
   }
-  if (options.expectedKey && !isCurrentAutoSuggestionKey(options.expectedKey)) return;
-
-  const context = buildAiConversationContext();
-  if (!context) {
-    if (!silent) toast("No real chat context is available for AI suggestions.", true);
+  if (eventName === "contact_read") {
+    const myId = window.YouChatDesktopBridge?.getClientId?.() || "";
+    if (data.byClientId && String(data.byClientId) === String(myId)) return;
+    const contact = state.contacts.find((item) => String(getContactId(item)) === String(data.contactId));
+    if (contact) {
+      clearContactReadStateLocally(contact);
+      renderContacts();
+    }
     return;
   }
-  if (options.expectedKey && !isCurrentAutoSuggestionKey(options.expectedKey)) return;
+  if (eventName === "campaign_progress") {
+    applyCampaignSkillPayload({
+      runtime: {
+        running: data.stage !== "done" && data.stage !== "error",
+        progress: data
+      }
+    });
+    if (state.activeTool === "campaign") rerenderSkillPanelPreservingScroll();
+    return;
+  }
+  if (eventName === "alimama_status") {
+    state.alimamaBridgeStatus = data || null;
+    if (state.activeTool === "order") renderToolContent();
+    if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    return;
+  }
+  if (eventName === "alimama_guard_event") {
+    if (data?.status) {
+      state.taobaoBindGuardStatus = data.status;
+      if (data.status.prefixProfile && window.YouChatOrderMatcher?.setLearnedOrderPrefixes) {
+        window.YouChatOrderMatcher.setLearnedOrderPrefixes(data.status.prefixProfile);
+      }
+      if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    }
+    if (data?.type === "bind_guard_sent") {
+      if (state.activeContact && String(getContactId(state.activeContact)) === String(data.contactId || "")) {
+        loadMessages(1, "replace", { forceBottom: true });
+      }
+      toast(`已自动完成淘宝丢单诊断并发送核验图（${data.contactName || ""} · ${data.orderNo || ""}）`);
+    }
+    return;
+  }
+  if (eventName === "alimama_render_cert_request") {
+    handleServerRenderCertRequest(data).catch(() => {});
+    return;
+  }
+  if (eventName === "hub_notice") {
+    if (state.clientPaused) return;
+    const noticeName = String(data.name || "").toLowerCase();
+    const isRed = noticeName.includes("timeout") || noticeName.includes("red") || noticeName.includes("accessin");
+    if (noticeName === "msgnotice" || noticeName === "allmsgnotice" || noticeName === "timeoutnotice" || noticeName === "accessin") {
+      window.YouChatDesktopBridge?.playMessageSound?.({
+        isRedPoint: isRed,
+        redSoundEnabled: state.redMsgSoundEnabled,
+        plainSoundEnabled: state.plainMsgSoundEnabled
+      });
+      window.YouChatDesktopBridge?.notifyMessage?.({
+        title: isRed ? "悠聊重点消息提醒" : "悠聊新消息",
+        body: isRed ? "收到客户红点 / 超时 / 待接入消息，请查看" : "收到新的客户消息",
+        isRedPoint: isRed
+      });
+    }
+    if (sseRefreshTimer) window.clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = window.setTimeout(() => {
+      if (state.autoRefreshRunning || state.clientPaused) return;
+      loadContacts({ preserveScroll: true, mode: state.contactListPage > 1 ? "merge" : "replace" });
+      if (state.activeContact) loadMessages(1, "merge");
+      loadClientNoticeBadge();
+    }, 350);
+  }
+}
 
-  const skillSuggestion = buildSkillSuggestion();
-  state.aiGenerating = true;
-  updateAiButtonState();
+function getFocusWatermarkAccountKey() {
+  return String(getSignalRAccountId() || getContactListAccountId() || state.accountId || "default").trim() || "default";
+}
+
+function hydrateFocusWatermarksFromLocalStorage() {
+  if (!focusNavigator?.loadWatermarks) return;
+  try {
+    focusNavigator.clearWatermarks?.();
+    const raw = localStorage.getItem(FOCUS_WATERMARK_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const accountKey = getFocusWatermarkAccountKey();
+    const accountContacts = parsed?.[accountKey];
+    if (accountContacts && typeof accountContacts === "object") {
+      focusNavigator.loadWatermarks(accountContacts);
+    }
+  } catch {
+    // Ignore malformed localStorage payload.
+  }
+}
+
+function persistFocusWatermarksToLocalStorage() {
+  if (!focusNavigator?.exportWatermarks) return;
+  try {
+    let root = {};
+    try {
+      const raw = localStorage.getItem(FOCUS_WATERMARK_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) root = parsed;
+    } catch {
+      root = {};
+    }
+    const accountKey = getFocusWatermarkAccountKey();
+    root[accountKey] = focusNavigator.exportWatermarks(500);
+    const pruned = Object.entries(root)
+      .filter(([, contacts]) => contacts && typeof contacts === "object" && Object.keys(contacts).length > 0)
+      .sort((a, b) => {
+        const maxA = Object.values(a[1]).reduce((m, r) => Math.max(m, Number(r?.updatedAt || 0)), 0);
+        const maxB = Object.values(b[1]).reduce((m, r) => Math.max(m, Number(r?.updatedAt || 0)), 0);
+        return maxB - maxA;
+      })
+      .slice(0, 10);
+    localStorage.setItem(FOCUS_WATERMARK_STORAGE_KEY, JSON.stringify(Object.fromEntries(pruned)));
+  } catch {
+    // Ignore quota / storage errors.
+  }
+}
+
+async function syncFocusWatermarksFromServer() {
+  if (!focusNavigator?.loadWatermarks) return;
+  const accountKey = getFocusWatermarkAccountKey();
+  try {
+    const response = await fetch(`/local/focus-state?accountId=${encodeURIComponent(accountKey)}`, { cache: "no-store" });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (!data?.success || !data.contacts || typeof data.contacts !== "object") return;
+    focusNavigator.loadWatermarks(data.contacts);
+    persistFocusWatermarksToLocalStorage();
+    if (state.activeContact && el.messageList && state.messages.length) {
+      applyFocusHandledStateToDom();
+    }
+  } catch {
+    // Offline/dev fallback: localStorage keeps working.
+  }
+}
+
+function pushFocusWatermarkToServer(contactId, watermark, { keepalive = false } = {}) {
+  const cid = String(contactId || "").trim();
+  if (!cid || !watermark) return Promise.resolve(null);
+  const accountId = getFocusWatermarkAccountKey();
+  const clientId = window.YouChatDesktopBridge?.getClientId?.() || "";
+  return fetch("/local/focus-state/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    keepalive: Boolean(keepalive),
+    body: JSON.stringify({
+      accountId,
+      contactId: cid,
+      handledBeforeTime: watermark.handledBeforeTime,
+      seenKeys: watermark.seenKeys,
+      updatedAt: watermark.updatedAt,
+      clientId
+    })
+  }).catch(() => null);
+}
+
+function collectVisiblePendingFocusKeys() {
+  if (!el.messageList || state.messageLoading || state.messagesFromPreview || !state.messages.length) {
+    return [];
+  }
+  const listRect = el.messageList.getBoundingClientRect();
+  if (!listRect || listRect.height <= 0) return [];
+  const nodes = [...el.messageList.querySelectorAll("[data-focus-msg='true'][data-focus-handled='false']")];
+  const keys = [];
+  for (const node of nodes) {
+    const rect = node.getBoundingClientRect();
+    if (!rect || rect.height <= 0) continue;
+    const intersects = rect.bottom > listRect.top + 8 && rect.top < listRect.bottom - 8;
+    if (intersects) {
+      const msgKey = String(node.getAttribute("data-msg-key") || "").trim();
+      if (msgKey) keys.push(msgKey);
+    }
+  }
+  return keys;
+}
+
+function applyFocusHandledStateToDom() {
+  const contactId = getContactId(state.activeContact);
+  if (!contactId || !focusNavigator || !el.messageList) return;
+  focusNavigator.rememberFocusMessages(contactId, state.messages, getMessageKey);
+  const byKey = new Map();
+  state.messages.forEach((msg, index) => {
+    const k = getMessageKey(msg, index);
+    if (k) byKey.set(k, msg);
+  });
+  el.messageList.querySelectorAll("[data-focus-msg='true'][data-msg-key]").forEach((article) => {
+    const msgKey = String(article.getAttribute("data-msg-key") || "");
+    const msg = byKey.get(msgKey);
+    if (!msg) return;
+    const handled = Boolean(msg.isFocusHandled);
+    const reason = String(msg.focusReason || article.getAttribute("data-focus-reason") || "重点消息");
+    article.setAttribute("data-focus-handled", handled ? "true" : "false");
+    article.classList.toggle("is-focus-handled", handled);
+    if (handled) article.classList.remove("is-focus-current");
+    const tagEl = article.querySelector(".focus-msg-tag");
+    if (tagEl) {
+      tagEl.textContent = handled ? `已看 · ${reason}` : reason;
+    }
+  });
+  updateFocusNavPill();
+}
+
+function commitActiveContactFocusWatermark({
+  acknowledgeAll = false,
+  includeVisible = true,
+  keepalive = false,
+  updateDom = false
+} = {}) {
+  const contactId = getContactId(state.activeContact);
+  if (!contactId || !focusNavigator?.buildCommitWatermark) return { changed: false };
+  const extraSeenKeys = includeVisible ? collectVisiblePendingFocusKeys() : [];
+  const res = focusNavigator.buildCommitWatermark(contactId, state.messages, getMessageKey, {
+    acknowledgeAll,
+    extraSeenKeys,
+    includeLatestMessageTime: acknowledgeAll
+  });
+  focusNavigator.clearVisitSeen?.(contactId);
+  if (acknowledgeAll || updateDom) {
+    focusNavigator.resetCursor?.(contactId);
+  }
+  if (res.changed) {
+    persistFocusWatermarksToLocalStorage();
+    pushFocusWatermarkToServer(contactId, res.watermark, { keepalive });
+  }
+  if (updateDom) {
+    applyFocusHandledStateToDom();
+  }
+  return res;
+}
+
+function updateFocusNavPill() {
+  if (!el.focusNavPill || !el.focusNavText) return;
+  if (!state.activeContact || !el.messageList || !focusNavigator) {
+    el.focusNavPill.classList.add("is-hidden");
+    el.focusNavPill.classList.remove("is-history-only");
+    syncMobileChrome();
+    return;
+  }
+  const summary = focusNavigator.getSummary(getContactId(state.activeContact), el.messageList);
+  el.focusNavPill.classList.toggle("is-hidden", summary.allTotal <= 0);
+  if (summary.pendingTotal > 0) {
+    el.focusNavPill.classList.remove("is-history-only");
+    if (summary.current > 0) {
+      el.focusNavText.textContent = `焦点 ${summary.current}/${summary.pendingTotal}`;
+    } else {
+      el.focusNavText.textContent = summary.handledTotal > 0
+        ? `新重点 ${summary.pendingTotal} 条`
+        : `重点 ${summary.pendingTotal} 条`;
+    }
+  } else if (summary.handledTotal > 0) {
+    el.focusNavPill.classList.add("is-history-only");
+    el.focusNavText.textContent = summary.scope === "all" && summary.current > 0
+      ? `历史 ${summary.current}/${summary.allTotal}`
+      : `历史重点 ${summary.handledTotal}`;
+  } else {
+    el.focusNavPill.classList.remove("is-history-only");
+  }
+  syncMobileChrome();
+}
+
+async function jumpFocusInActiveContact(mode = "next", options = {}) {
+  if (!state.activeContact || !el.messageList || !focusNavigator) return { jumped: false, total: 0 };
+  const contactId = getContactId(state.activeContact);
+  const scope = options.scope || "pending";
+  const wrap = options.wrap !== false;
+  if (state.messagesFromPreview || !state.messages.length) {
+    await loadMessages(1, "replace", { jumpUnread: false });
+  }
+  focusNavigator.rememberFocusMessages(contactId, state.messages, getMessageKey);
+  const summaryBefore = focusNavigator.getSummary(contactId, el.messageList);
+  let res = focusNavigator.cycleDomFocus(contactId, el.messageList, mode, { scope, wrap });
+  const watermark = focusNavigator.getWatermark?.(contactId) || { handledBeforeTime: 0 };
+  const skipOlderCrawl = scope === "pending"
+    && !options.forceSearchOlder
+    && (summaryBefore.handledTotal > 0 || Number(watermark.handledBeforeTime || 0) > 0);
+  let attempts = 0;
+  while (!res.jumped && state.messageHasMore && attempts < 5 && !skipOlderCrawl && !res.exhausted) {
+    attempts += 1;
+    await loadMessages((state.messagePage || 1) + 1, "append", { jumpUnread: false });
+    focusNavigator.rememberFocusMessages(contactId, state.messages, getMessageKey);
+    res = focusNavigator.cycleDomFocus(contactId, el.messageList, mode, { scope, wrap });
+  }
+  updateFocusNavPill();
+  if (res.jumped) {
+    if (!options.silent) {
+      const prefix = scope === "all" ? "历史重点" : "焦点消息";
+      toast(`${prefix} (${res.index + 1}/${res.total}) · ${res.reason}`);
+    }
+  } else if (!options.silent && !options.silentIfEmpty && !res.exhausted) {
+    if (scope === "pending" && summaryBefore.handledTotal > 0) {
+      toast(`暂无新未看重点（已看过 ${summaryBefore.handledTotal} 条历史重点，点击灰色胶囊可回看）`);
+    } else {
+      toast("当前已加载记录中没有检测到系统未识别或红点焦点消息。");
+    }
+  }
+  return res;
+}
+
+async function inviteContactScore() {
+  const contactId = getContactId(state.activeContact);
+  if (!contactId) {
+    toast("请先选择一个会话。", true);
+    return;
+  }
+  try {
+    await api("/Conversation/InviteScore", { contactId });
+    toast("已向当前客户发送服务评价邀请。");
+  } catch (error) {
+    toast(`发送邀评失败：${error.message}`, true);
+  }
+}
+
+async function accessGuestbookHundred() {
+  if (!window.confirm("确定从留言池批量接入最多 100 位待处理客户到当前列表吗？")) return;
+  try {
+    const accountId = getContactListAccountId() || state.accountId || "";
+    await api("/Conversation/AccessInHundred", { accountId });
+    toast("已提交批量接入 100 位留言请求。");
+    await loadContacts({ preserveScroll: false });
+  } catch (error) {
+    toast(`批量接入失败：${error.message}`, true);
+  }
+}
+
+function showEditFaqModal(faq) {
+  openToolModal({
+    type: "faq-edit",
+    title: "修改快捷回复",
+    confirmText: "保存修改",
+    body: `
+      <label class="modal-field">
+        <span>标题</span>
+        <input id="editFaqTitle" value="${escapeAttr(faq.title || "")}" placeholder="请输入标题" />
+      </label>
+      <label class="modal-field">
+        <span>回复内容</span>
+        <textarea id="editFaqContent" rows="6" placeholder="请输入回复正文">${escapeHtml(faq.content || "")}</textarea>
+      </label>
+    `,
+    onConfirm: async () => {
+      const title = $("editFaqTitle")?.value.trim() || "";
+      const content = $("editFaqContent")?.value.trim() || "";
+      if (!content) {
+        toast("快捷回复内容不能为空。", true);
+        return false;
+      }
+      try {
+        await api("/Faq/Update", {
+          id: faq.idStr || faq.id,
+          title,
+          talkTitle: title,
+          content,
+          talkContent: content
+        });
+        toast("快捷回复已更新。");
+        closeToolModal();
+        await loadFaq();
+        return true;
+      } catch (error) {
+        toast(`保存失败：${error.message}`, true);
+        return false;
+      }
+    }
+  });
+  window.setTimeout(() => $("editFaqContent")?.focus(), 0);
+}
+
+async function refreshActiveRobotInfo() {
+  const contact = state.activeContact;
+  const robot = contact?.robot || {};
+  const idVal = firstValue(robot.id, robot.robotIdInt, contact?.robotAutoId, "");
+  try {
+    let targetId = /^\d+$/.test(String(idVal)) ? Number(idVal) : 0;
+    if (!targetId) {
+      const listRes = await api("/Robot/GetList", { keyWord: "" });
+      const robots = getRecordsDeep(listRes);
+      const wxid = firstValue(robot.robotId, contact?.robotId, "");
+      const matched = robots.find((r) => String(r.robotId || r.wxId || "") === String(wxid)) || robots[0];
+      targetId = Number(matched?.id || 0);
+    }
+    if (!targetId) throw new Error("未找到可刷新的机器人数字 ID");
+    await api("/Robot/RefreshRobotInfo", { id: targetId });
+    toast("已向服务端提交同步机器人资料指令。");
+    await loadContactInfo();
+  } catch (error) {
+    toast(`刷新机器人信息失败：${error.message}`, true);
+  }
+}
+
+function toggleGlobalContactSearch() {
+  state.globalContactSearch = !state.globalContactSearch;
+  el.searchGlobalContacts?.classList.toggle("is-active", state.globalContactSearch);
+  handleContactSearchInput();
+}
+
+async function handleContactSearchInput() {
+  const keyword = el.search?.value?.trim() || "";
+  if (state.globalContactSearch && keyword) {
+    try {
+      const accountId = getContactListAccountId() || state.accountId || "";
+      const payload = await api("/Contact/SearchContactList", {
+        searchStr: keyword,
+        keyWord: keyword,
+        accountId,
+        pageIndex: 1,
+        pageSize: 60
+      });
+      const records = getRecordsDeep(payload).map((item, idx) => normalizeContact(item, idx));
+      state.contacts = records;
+      state.totalContacts = records.length;
+      state.contactListHasMore = false;
+      renderContacts();
+      return;
+    } catch (error) {
+      toast(`全库检索失败，已回退当前列表过滤：${error.message}`, true);
+    }
+  }
+  await loadContacts();
+}
+
+async function handleContactFilterClick(event) {
+  const chip = event.target.closest("[data-contact-filter]");
+  if (!chip) return;
+  const filter = chip.dataset.contactFilter || "all";
+  state.contactFilter = filter;
+  el.contactFilterBar?.querySelectorAll("[data-contact-filter]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.contactFilter === filter);
+  });
+  if (filter === "unreplied") {
+    try {
+      const payload = await api("/ChatContent/GetNotReplyConversationList", {
+        accountId: getContactListAccountId() || state.accountId || "",
+        current: 1,
+        size: 100
+      });
+      const rows = getRecordsDeep(payload);
+      state.unrepliedContactIds = new Set(
+        rows.map((row) => String(row.contactId || row.id || "")).filter(Boolean)
+      );
+    } catch (error) {
+      log("GetNotReplyConversationList failed", { error: error.message });
+    }
+  }
+  renderContacts();
+}
+
+async function cleanupReplySkillsServer() {
+  try {
+    const response = await fetch("/local/reply-skills/cleanup", { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok || payload.success === false) {
+      throw new Error(getMessage(payload) || `HTTP ${response.status}`);
+    }
+    if (Array.isArray(payload.skills)) {
+      state.replySkills = payload.skills;
+    } else {
+      await loadReplySkills();
+    }
+    renderToolContent();
+    toast(payload.message || "话术库脏词清理完成。");
+  } catch (error) {
+    toast(`清理失败：${error.message}`, true);
+  }
+}
+
+function saveCampaignConfigFromPanel() {
+  if (!el.toolContent) return;
+  const recentDays = Number(el.toolContent.querySelector('[data-campaign-setting="recentDays"]')?.value || 7);
+  const model = String(el.toolContent.querySelector('[data-campaign-setting="model"]')?.value || "gpt-6-luna").trim();
+  const pendingConfidence = Number(el.toolContent.querySelector('[data-campaign-setting="pendingConfidence"]')?.value || 0.68);
+  const includeGuideImage = Boolean(el.toolContent.querySelector('[data-campaign-setting="includeGuideImage"]')?.checked);
+  state.campaignConfigOpen = false;
+  saveCampaignSkillSettings({
+    recentDays,
+    model,
+    pendingConfidence,
+    includeGuideImage
+  });
+}
+
+async function ignoreAllCampaignFindings() {
+  if (!window.confirm("确定批量忽略所有待处理的大促候选吗？")) return;
+  state.campaignSkillSaving = true;
+  rerenderSkillPanelPreservingScroll();
+  try {
+    const response = await fetch("/local/campaign-skill/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ignore-all" })
+    });
+    const payload = await response.json();
+    if (!response.ok || payload.success === false) throw new Error(getMessage(payload) || `HTTP ${response.status}`);
+    applyCampaignSkillPayload(payload);
+    toast(payload.message || "已批量忽略。");
+  } catch (error) {
+    toast(`批量忽略失败：${error.message}`, true);
+  } finally {
+    state.campaignSkillSaving = false;
+    rerenderSkillPanelPreservingScroll();
+  }
+}
+
+function showSoundSettingsModal() {
+  openToolModal({
+    type: "sound-settings",
+    title: "消息提示音与桌面通知",
+    confirmText: "保存设置",
+    body: `
+      <div class="sound-settings-sheet">
+        <label class="settings-toggle">
+          <input id="soundRedMsgToggle" type="checkbox" ${state.redMsgSoundEnabled ? "checked" : ""} />
+          <span>收到重点 / 红点 / 超时消息时播放提示音</span>
+        </label>
+        <label class="settings-toggle">
+          <input id="soundPlainMsgToggle" type="checkbox" ${state.plainMsgSoundEnabled ? "checked" : ""} />
+          <span>收到普通客户消息时也播放提示音</span>
+        </label>
+        <div class="sound-preview-row">
+          <button class="btn-secondary btn-sm" type="button" data-action="preview-msg-sound">试听提示音 (msg.wav)</button>
+        </div>
+      </div>
+    `,
+    onConfirm: async () => {
+      state.redMsgSoundEnabled = Boolean($("soundRedMsgToggle")?.checked);
+      state.plainMsgSoundEnabled = Boolean($("soundPlainMsgToggle")?.checked);
+      localStorage.setItem("youchat.sound.red", String(state.redMsgSoundEnabled));
+      localStorage.setItem("youchat.sound.plain", String(state.plainMsgSoundEnabled));
+      toast("提示音设置已保存。");
+      closeToolModal();
+      return true;
+    }
+  });
+}
+
+function renderSessionDevicesModal() {
+  const myId = window.YouChatDesktopBridge?.getClientId?.() || "";
+  const devices = Array.isArray(state.sessionDevices) ? state.sessionDevices : [];
+  if (!devices.length) {
+    return '<div class="empty-state">当前暂无多端租约信息，请先连接后端服务。</div>';
+  }
+  return `
+    <div class="session-devices-list">
+      ${devices.map((dev) => {
+        const isSelf = String(dev.clientId || "") === String(myId);
+        return `
+          <article class="session-device-row ${isSelf ? "is-self" : ""}">
+            <div>
+              <strong>${escapeHtml(dev.deviceLabel || "工作台终端")} ${isSelf ? '<em class="self-tag">当前设备</em>' : ""}</strong>
+              <small>ID: ${escapeHtml(dev.clientId || "-")} · 上线: ${escapeHtml(formatShortDateTime(dev.connectedAt || dev.lastSeenAt))}</small>
+            </div>
+            <span class="badge badge-ok">在线</span>
+          </article>
+        `;
+      }).join("")}
+    </div>
+    <p class="modal-hint">多台设备可同时登录并独立接收 SSE 消息推送，“仅退出本端”不会踢掉其他已在线的桌面或网页终端。</p>
+  `;
+}
+
+async function showSessionDevicesModal() {
+  openToolModal({
+    type: "session-devices",
+    title: "多端在线设备",
+    confirmText: "刷新",
+    body: '<div class="client-modal-loading">正在查询当前在线设备...</div>',
+    onConfirm: async () => {
+      await fetchSessionDevicesStatus();
+      return false;
+    }
+  });
+  await fetchSessionDevicesStatus();
+}
+
+async function fetchSessionDevicesStatus() {
+  try {
+    const accountId = getSignalRAccountId() || state.accountId || "2";
+    const res = await fetch(`/local/session/status?accountId=${encodeURIComponent(accountId)}&apiBase=${encodeURIComponent(state.apiBase || "")}`, { cache: "no-store" });
+    const data = await res.json();
+    if (Array.isArray(data.devices)) {
+      state.sessionDevices = data.devices;
+      updateConnectionState(false);
+    }
+    if (state.activeModal?.type === "session-devices") renderActiveModalBody();
+  } catch (error) {
+    toast(`查询在线设备失败：${error.message}`, true);
+  }
+}
+
+const UI_SVG_PATHS = {
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
+  enter: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/>'
+};
+
+function uiIcon(name) {
+  const path = UI_SVG_PATHS[name] || UI_SVG_PATHS.search;
+  return `<svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+
+function applyThemeMode(mode) {
+  const theme = mode === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = theme;
+  if (el.themeToggleButton) {
+    el.themeToggleButton.dataset.theme = theme;
+    el.themeToggleButton.title = theme === "dark" ? "切换到极光琉璃浅色模式" : "切换到星夜极光暗黑模式";
+  }
+}
+
+function initThemePreference() {
+  const saved = localStorage.getItem("youchat.theme");
+  applyThemeMode(saved === "dark" ? "dark" : "light");
+}
+
+function toggleThemePreference() {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("youchat.theme", next);
+  applyThemeMode(next);
+  toast(next === "dark" ? "已切换至星夜极光暗黑主题。" : "已切换至极光琉璃浅色主题。");
+}
+
+async function ensureAndSelectContactById(contactId, hint = {}) {
+  const cid = String(contactId || "").trim();
+  if (!cid) throw new Error("缺少客户会话编号");
+  const sourceTab = ["current", "guestbook", "history"].includes(hint.listSource) ? hint.listSource : "";
+  let contact = state.contacts.find((item) => String(getContactId(item)) === cid) || null;
+
+  if (!contact && sourceTab && sourceTab !== state.listTab) {
+    state.listTab = sourceTab;
+    state.contactListPage = 1;
+    state.contactListHasMore = false;
+    renderConversationTabs();
+    await loadContacts({ preserveScroll: false });
+    contact = state.contacts.find((item) => String(getContactId(item)) === cid) || null;
+  }
+
+  if (!contact) {
+    let raw = null;
+    try {
+      const payload = await api("/Contact/GetContactInfo", { contactId: cid });
+      raw = unwrapPayloadData(payload);
+    } catch {}
+    contact = normalizeContact({
+      ...(raw && typeof raw === "object" ? raw : {}),
+      id: cid,
+      contactId: cid,
+      userName: hint.userName || raw?.userName || "",
+      nickName: hint.nickName || raw?.nickName || raw?.userRemark || "",
+      accountId: hint.accountId || raw?.accountId || raw?.accId || ""
+    }, 0);
+    state.contacts = mergeContacts([contact], state.contacts);
+    renderContacts();
+  }
+
+  await selectContactById(cid);
+  focusContactCard(cid, { preventScroll: false });
+  if (isMobileWorkbench()) setMobilePanel("chat");
+}
+
+
+/* ================= Abnormal Order Scan, 3.52 Bridge & Mobile Chrome ================= */
+
+const ORDER_SCAN_PLATFORMS = [0, 1, 2, 3, 11];
+const MAX_ORDER_SCAN_CACHE_ENTRIES = 30;
+
+function setMobileComposerToolsOpen(open) {
+  const nextOpen = Boolean(open);
+  const composer = document.querySelector(".composer");
+  if (composer) composer.classList.toggle("is-mobile-tools-open", nextOpen);
+  if (el.mobileComposerToolsToggle) {
+    el.mobileComposerToolsToggle.classList.toggle("is-active", nextOpen);
+    el.mobileComposerToolsToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  }
+}
+
+function initMobileViewportAndGestures() {
+  const syncViewportHeight = () => {
+    const vv = window.visualViewport;
+    const height = vv ? Math.round(vv.height) : window.innerHeight;
+    const isCompact = isMobileWorkbench() || window.innerHeight <= 520;
+    if (isCompact && height > 180) {
+      document.documentElement.style.setProperty("--app-vh", `${height}px`);
+    } else {
+      document.documentElement.style.removeProperty("--app-vh");
+    }
+    const activeEl = document.activeElement;
+    const isEditing = Boolean(
+      activeEl && (
+        activeEl === el.replyText
+        || activeEl.tagName === "INPUT"
+        || activeEl.tagName === "TEXTAREA"
+        || activeEl.isContentEditable
+      )
+    );
+    const kbOpen = Boolean(isCompact && vv && (window.innerHeight - vv.height) > 120 && isEditing);
+    const wasKbOpen = document.body.classList.contains("is-mobile-keyboard-open");
+    document.body.classList.toggle("is-mobile-keyboard-open", kbOpen);
+    if (kbOpen && !wasKbOpen && state.mobilePanel === "chat") {
+      scheduleMessageListBottom({ force: false, watchImages: false });
+    }
+  };
+
+  syncViewportHeight();
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncViewportHeight);
+    window.visualViewport.addEventListener("scroll", syncViewportHeight);
+  }
+  window.addEventListener("resize", syncViewportHeight);
+  window.addEventListener("orientationchange", () => {
+    window.setTimeout(syncViewportHeight, 120);
+  });
+
+  el.mobileComposerToolsToggle?.addEventListener("click", () => {
+    const composer = document.querySelector(".composer");
+    setMobileComposerToolsOpen(!composer?.classList.contains("is-mobile-tools-open"));
+  });
+  el.mobileQuickImageBtn?.addEventListener("click", () => {
+    setMobileComposerToolsOpen(false);
+    el.imageFileInput?.click();
+  });
+  el.mobileQuickAiBtn?.addEventListener("click", () => {
+    setMobileComposerToolsOpen(false);
+    generateAiWithRelay();
+  });
+  el.replyText?.addEventListener("focus", () => {
+    if (isMobileWorkbench() || window.innerHeight <= 520) {
+      setMobileComposerToolsOpen(false);
+      window.setTimeout(() => {
+        syncViewportHeight();
+        if (state.mobilePanel === "chat") {
+          scheduleMessageListBottom({ force: false, watchImages: false });
+        }
+      }, 180);
+    }
+  });
+  el.replyText?.addEventListener("blur", () => {
+    window.setTimeout(syncViewportHeight, 80);
+  });
+
+  let swipeStart = null;
+  el.workbenchView?.addEventListener("touchstart", (event) => {
+    if (!isMobileWorkbench() || event.touches.length !== 1) {
+      swipeStart = null;
+      return;
+    }
+    const touch = event.touches[0];
+    swipeStart = touch.clientX <= 32
+      ? { x: touch.clientX, y: touch.clientY, time: Date.now() }
+      : null;
+  }, { passive: true });
+  el.workbenchView?.addEventListener("touchend", (event) => {
+    if (!swipeStart || !isMobileWorkbench() || !event.changedTouches?.length) {
+      swipeStart = null;
+      return;
+    }
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - swipeStart.x;
+    const dy = touch.clientY - swipeStart.y;
+    const elapsed = Date.now() - swipeStart.time;
+    swipeStart = null;
+    if (elapsed > 650 || dx < 68 || Math.abs(dx) <= Math.abs(dy) * 1.6) return;
+    if (state.mobilePanel === "tool") setMobilePanel("chat");
+    else if (state.mobilePanel === "chat") setMobilePanel("list");
+  }, { passive: true });
+}
+
+function handleMobileNavClick(event) {
+  const button = event.target.closest("[data-mobile-nav]");
+  if (!button) return;
+  const panel = button.dataset.mobileNav || "list";
+  if (panel === "list") {
+    if (state.mobilePanel === "list") {
+      if (getListUnreadCount("current") > 0) {
+        jumpToUnreadInActiveList("current");
+      }
+      return;
+    }
+    setMobilePanel("list");
+    return;
+  }
+  if (panel === "chat") {
+    setMobilePanel("chat");
+    scheduleMessageListBottom({ force: false, watchImages: true });
+    return;
+  }
+  if (panel === "tool") {
+    setMobilePanel("tool");
+    loadToolDataForActiveTab();
+  }
+}
+
+function setMobileBadgeCount(node, count) {
+  if (!node) return;
+  const num = Number(count || 0);
+  node.textContent = num > 99 ? "99+" : String(num);
+  node.dataset.empty = num > 0 ? "false" : "true";
+}
+
+function syncMobileChrome() {
+  const panel = ["list", "chat", "tool"].includes(state.mobilePanel) ? state.mobilePanel : "list";
+  el.mobileNavBar?.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.mobileNav === panel);
+  });
+
+  const unreadTotal = Number(getListUnreadCount("current") || 0) + Number(getListUnreadCount("guestbook") || 0);
+  setMobileBadgeCount(el.mobileNavUnreadBadge, unreadTotal);
+  if (el.mobileBackToList) {
+    const unreadBadgeText = unreadTotal > 99 ? "99+" : String(unreadTotal);
+    el.mobileBackToList.textContent = unreadTotal > 0 ? `‹ 会话 (${unreadBadgeText})` : "‹ 会话";
+  }
+
+  const focusTotal = state.activeContact && el.messageList && focusNavigator
+    ? Number(focusNavigator.getSummary(getContactId(state.activeContact), el.messageList)?.total || 0)
+    : 0;
+  setMobileBadgeCount(el.mobileNavFocusBadge, focusTotal);
+
+  const cached = getOrderCacheForContact(state.activeContact);
+  const abnormalBadge = cached?.summary?.abnormalCount || 0;
+  setMobileBadgeCount(el.mobileNavToolBadge, abnormalBadge);
+
+  if (el.mobileToolTitle) {
+    el.mobileToolTitle.textContent = state.activeContact
+      ? `${getContactDisplayName(state.activeContact)} · 工具`
+      : "客户与工具";
+  }
+  if (el.mobileQuickAbnormalBtn) {
+    el.mobileQuickAbnormalBtn.classList.toggle("is-active", state.activeTool === "order" && state.orderAbnormalOnly);
+  }
+}
+
+function formatOrderYearMonth(value) {
+  if (!value) return "";
+  const ms = getTimeValue(value);
+  if (!ms) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function getOrderCacheKey(contact = state.activeContact) {
+  const id = getContactId(contact);
+  const userName = getContactUserName(contact);
+  return String(id || userName || "");
+}
+
+function getOrderCacheForContact(contact = state.activeContact) {
+  const key = getOrderCacheKey(contact);
+  return key ? state.orderScanCache?.[key] || null : null;
+}
+
+function storeOrderCacheForContact(contact, orders = [], sources = []) {
+  const key = getOrderCacheKey(contact);
+  if (!key) return null;
+  const deduped = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.dedupAndMergeOrders(orders)
+    : orders;
+  const summary = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.summarizeAbnormalOrders(deduped)
+    : { totalScanned: deduped.length, abnormalCount: 0, rightsCount: 0, unaccountedCount: 0, blockingCount: 0 };
+  const abnormalOrders = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.filterAbnormalOrders(deduped, "all")
+    : [];
+
+  const keys = Object.keys(state.orderScanCache || {});
+  if (!state.orderScanCache[key] && keys.length >= MAX_ORDER_SCAN_CACHE_ENTRIES) {
+    const oldestKey = keys[0];
+    if (oldestKey) delete state.orderScanCache[oldestKey];
+  }
+
+  state.orderScanCache[key] = {
+    scannedAt: Date.now(),
+    allOrders: deduped,
+    abnormalOrders,
+    summary,
+    sources: [...new Set(sources.filter(Boolean))]
+  };
+  syncMobileChrome();
+  return state.orderScanCache[key];
+}
+
+function getMergedKnownOrdersForActiveContact() {
+  const activeId = String(getContactId(state.activeContact) || "");
+  const cachedOrders = getOrderCacheForContact(state.activeContact)?.allOrders || [];
+  const activeOrders = activeId && String(state.orderContactId || activeId) === activeId
+    ? state.orders || []
+    : [];
+  if (!window.YouChatOrderAnomaly) return [...activeOrders, ...cachedOrders];
+  return window.YouChatOrderAnomaly.dedupAndMergeOrders([...activeOrders, ...cachedOrders]);
+}
+
+function getActiveAbnormalOrderSummary() {
+  const cached = getOrderCacheForContact(state.activeContact);
+  const merged = getMergedKnownOrdersForActiveContact();
+  if (window.YouChatOrderAnomaly) {
+    return window.YouChatOrderAnomaly.summarizeAbnormalOrders(merged);
+  }
+  return cached?.summary || { totalScanned: merged.length, abnormalCount: 0, rightsCount: 0, unaccountedCount: 0, blockingCount: 0 };
+}
+
+function getDisplayedOrderList() {
+  if (!state.orderAbnormalOnly) return state.orders || [];
+  const merged = getMergedKnownOrdersForActiveContact();
+  let filtered = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.filterAbnormalOrders(merged, state.orderAbnormalSubFilter || "all")
+    : merged;
+  const keyword = String(state.orderKeyword || "").trim().toLowerCase();
+  if (keyword) {
+    filtered = filtered.filter((item) => [
+      item.orderNo,
+      item.parentOrderNo,
+      item.childOrderNo,
+      item.title,
+      item.status,
+      item.platformName
+    ].some((val) => String(val || "").toLowerCase().includes(keyword)));
+  }
+  return filtered;
+}
+
+function openAbnormalOrdersView() {
+  state.orderKeyword = "";
+  state.orderAbnormalOnly = true;
+  setToolTab("order");
+}
+
+function stopOrderScan(options = {}) {
+  state.orderScanRunId = Number(state.orderScanRunId || 0) + 1;
+  if (!state.orderScanning) return;
+  state.orderScanning = false;
+  state.orderScanProgress = "";
+  if (state.activeTool === "order") renderToolContent();
+  if (!options.silent) toast("已停止当前订单扫描，保留已获取结果。");
+}
+
+async function scanCustomerAbnormalOrders(options = {}) {
+  const contact = state.activeContact;
+  const userName = getContactUserName(contact);
+  if (!contact || !userName) {
+    if (!options.auto) toast("请先选择需要排查订单的客户会话。", true);
+    return;
+  }
+
+  const cacheKey = getOrderCacheKey(contact);
+  const existingCache = getOrderCacheForContact(contact);
+  if (!options.force && options.auto && existingCache) {
+    if (state.activeTool === "order") renderToolContent();
+    return;
+  }
+  if (!options.force && state.orderScanning) {
+    return;
+  }
+
+  const runId = (state.orderScanRunId = Number(state.orderScanRunId || 0) + 1);
+  const collected = [...getMergedKnownOrdersForActiveContact()];
+  const sources = [];
+  state.orderScanning = true;
+  state.orderScanProgress = "准备扫描客服库多平台订单...";
+  if (state.activeTool === "order") renderToolContent();
 
   try {
-    const payload = {
-      ...getAiRelayBasePayload(),
-      messages: [
-        {
-          role: "system",
-          content: [
-            "You are a customer-service reply assistant.",
-            "Use the real conversation, matched skill, quick replies, and learned manual reply patterns together.",
-            "Generate 1 to 3 short Chinese replies that can be sent directly.",
-            "Do not invent order facts, rebates, balances, user ids, or backend states.",
-            `If the issue truly cannot be resolved, you may guide the customer to send 客服 or open ${ONLINE_SERVICE_URL}.`,
-            "Prefer JSON array output such as [\"reply 1\", \"reply 2\", \"reply 3\"]."
-          ].join("\n")
-        },
-        {
-          role: "user",
-          content: buildAiConversationContextWithReferences(context, skillSuggestion)
-        }
-      ]
-    };
+    const deviceOrder = window.YouChatOrderAnomaly
+      ? window.YouChatOrderAnomaly.inferOrderDeviceTypesForContact(contact)
+      : [Number(state.orderDeviceType || 0), 0];
+    const primaryDevice = deviceOrder[0] ?? 0;
 
-    const started = Date.now();
-    const response = await fetch("/ai/chat/completions", {
+    for (const ot of ORDER_SCAN_PLATFORMS) {
+      if (runId !== state.orderScanRunId || getOrderCacheKey(state.activeContact) !== cacheKey) return;
+      state.orderScanProgress = `正在扫描客服库：${orderTypeLabel(ot)}...`;
+      if (state.activeTool === "order") renderToolContent();
+
+      let current = 1;
+      let total = 0;
+      const maxPages = 3;
+      while (current <= maxPages) {
+        if (runId !== state.orderScanRunId || getOrderCacheKey(state.activeContact) !== cacheKey) return;
+        let payload;
+        try {
+          payload = await api("/Order/GetPageList", {
+            userName,
+            orderType: ot,
+            orderDeviceType: primaryDevice,
+            current,
+            size: 50,
+            keyword: "",
+            contactId: getContactId(contact)
+          });
+        } catch {
+          break;
+        }
+        const rawRecords = getRecords(payload);
+        total = getTotal(payload) || total;
+        if (!rawRecords.length) break;
+        const normalizedRows = rawRecords.map((row) => normalizeOrder({ orderType: ot, ...row }));
+        collected.push(...normalizedRows);
+        sources.push("youchat");
+        storeOrderCacheForContact(contact, collected, sources);
+        if (state.activeTool === "order") renderToolContent();
+        if (rawRecords.length < 50 || (total > 0 && current * 50 >= total)) break;
+        current += 1;
+      }
+    }
+
+    // If customer channel was non-personal and nothing was found yet, probe channel 0 fallback for淘宝/京东.
+    if (!collected.length && primaryDevice !== 0) {
+      for (const ot of [0, 1]) {
+        if (runId !== state.orderScanRunId || getOrderCacheKey(state.activeContact) !== cacheKey) return;
+        try {
+          const payload = await api("/Order/GetPageList", {
+            userName,
+            orderType: ot,
+            orderDeviceType: 0,
+            current: 1,
+            size: 50,
+            keyword: "",
+            contactId: getContactId(contact)
+          });
+          const rawRecords = getRecords(payload);
+          if (rawRecords.length) {
+            collected.push(...rawRecords.map((row) => normalizeOrder({ ...row, orderType: ot })));
+            sources.push("youchat");
+          }
+        } catch {
+          // Ignore fallback channel failure.
+        }
+      }
+    }
+
+    const userLongId = getContactUserId(contact);
+    if (state.operatorBridgeStatus?.configured && /^\d{3,24}$/.test(String(userLongId || "").trim())) {
+      if (runId !== state.orderScanRunId || getOrderCacheKey(state.activeContact) !== cacheKey) return;
+      state.orderScanProgress = "正在同步 3.52youzai 未入账/维权淘宝订单...";
+      if (state.activeTool === "order") renderToolContent();
+      try {
+        const res = await fetch("/local/operator/tb-orders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            userId: String(userLongId).trim(),
+            year: new Date().getFullYear(),
+            unaccountedOnly: true,
+            timeType: state.operatorBridgeStatus.timeType || "createdt"
+          })
+        });
+        const data = await res.json();
+        if (res.ok && data?.success && Array.isArray(data.records)) {
+          collected.push(...data.records.map(normalizeOrder));
+          sources.push("3.52youzai");
+        } else if (data?.message && !options.auto) {
+          toast(`3.52youzai 拉取提示：${data.message}`, true);
+        }
+      } catch (err) {
+        if (!options.auto) toast(`3.52youzai 桥接请求失败：${err.message}`, true);
+      }
+    }
+
+    if (runId !== state.orderScanRunId || getOrderCacheKey(state.activeContact) !== cacheKey) return;
+    const saved = storeOrderCacheForContact(contact, collected, sources);
+    const summary = saved?.summary || { totalScanned: collected.length, abnormalCount: 0, blockingCount: 0 };
+    if (!options.auto || summary.blockingCount > 0) {
+      toast(
+        summary.abnormalCount > 0
+          ? `扫描 ${summary.totalScanned} 笔订单，发现 ${summary.abnormalCount} 笔异常（${summary.blockingCount} 笔阻碍提现）。`
+          : `已扫描 ${summary.totalScanned} 笔订单，暂未发现维权或未入账异常。`
+      );
+    }
+  } finally {
+    if (runId === state.orderScanRunId) {
+      state.orderScanning = false;
+      state.orderScanProgress = "";
+      if (state.activeTool === "order") renderToolContent();
+      renderMessagesPreservingScroll();
+      syncMobileChrome();
+    }
+  }
+}
+
+function fillAbnormalOrderReply(orderKey) {
+  const candidates = [
+    ...getDisplayedOrderList(),
+    ...getMergedKnownOrdersForActiveContact(),
+    ...(state.orders || [])
+  ];
+  const order = candidates.find((item) => getOrderExplainKey(item) === String(orderKey || ""))
+    || candidates.find((item) => String(item.orderNo || "") === String(orderKey || ""));
+  if (!order) {
+    toast("未找到对应订单详情。", true);
+    return;
+  }
+
+  const replyText = window.YouChatOrderAnomaly
+    ? window.YouChatOrderAnomaly.buildAbnormalOrderCustomerReply(order)
+    : `亲，帮您核实到订单 ${order.orderNo} 当前状态为【${order.status}】，请确认是否存在维权/退款未完结情况。`;
+  setReplyTextContent(escapeHtml(replyText));
+  updateComposerStatus();
+  if (isMobileWorkbench()) setMobilePanel("chat");
+  else if (isTabletWorkbench()) toggleToolDrawer(false);
+  el.replyText?.focus();
+  toast("已将异常订单解释话术填入输入框。");
+}
+
+function exportCurrentOrdersCsv() {
+  const rows = state.orderAbnormalOnly ? getDisplayedOrderList() : getMergedKnownOrdersForActiveContact();
+  if (!rows.length) {
+    toast("当前没有可导出的订单数据，请先加载或扫描订单。", true);
+    return;
+  }
+  const csv = window.YouChatOrderAnomaly?.buildOrdersCsvContent?.(rows);
+  if (!csv) return;
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  const safeName = String(getContactDisplayName(state.activeContact) || "orders").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 24);
+  const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  anchor.href = url;
+  anchor.download = `orders_${safeName}_${dateTag}.csv`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`已导出 ${rows.length} 条订单（CSV / Excel 兼容）。`);
+}
+
+async function loadOperatorBridgeStatus(options = {}) {
+  try {
+    const res = await fetch("/local/operator/status", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    state.operatorBridgeStatus = data || null;
+    if (state.activeTool === "order") renderToolContent();
+    return state.operatorBridgeStatus;
+  } catch (error) {
+    if (!options.silent) toast(`读取 3.52 桥接状态失败：${error.message}`, true);
+    return null;
+  }
+}
+
+async function clearOperatorBridgeTokenFromModal() {
+  try {
+    const res = await fetch("/local/operator/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true })
+    });
+    const data = await res.json();
+    if (!res.ok || data?.success === false) throw new Error(data?.message || `HTTP ${res.status}`);
+    state.operatorBridgeStatus = data;
+    closeToolModal();
+    if (state.activeTool === "order") renderToolContent();
+    toast("已清除本地保存的 3.52youzai Token。");
+  } catch (error) {
+    toast(`清除失败：${error.message}`, true);
+  }
+}
+
+function showOperatorBridgeModal() {
+  const status = state.operatorBridgeStatus || {};
+  const configured = Boolean(status.configured);
+  const timeType = status.timeType || "createdt";
+  openToolModal({
+    type: "operator-bridge",
+    size: "wide",
+    title: "3.52youzai.com 运营商后台接入",
+    confirmText: "保存接入配置",
+    body: `
+      <div class="operator-bridge-sheet">
+        <div class="user-edit-current">
+          <div>
+            <strong>当前状态：${configured ? "已接入 Token" : "未配置 Token"}</strong>
+            <span>${configured ? `已脱敏凭证 ${escapeHtml(status.tokenMask || "****")} · 可跨月扫描淘宝 status=0/3 未入账及维权单` : "不配置也可直接使用客服库多平台异常筛选；配置后可联合拉取 3.52youzai.com 淘宝未入账订单。"}</span>
+          </div>
+          ${configured ? `<button class="mini-action danger" type="button" data-client-modal-action="clear-operator-token">清除凭证</button>` : ""}
+        </div>
+        <label class="modal-field">
+          <span>Authorization Token（支持粘贴 UUID、Header 行或浏览器 localStorage JSON）</span>
+          <textarea id="operatorBridgeTokenInput" rows="3" placeholder="${configured ? "已保存 Token；如需更换请粘贴新的 Token" : "例如从 3.52youzai.com 请求头复制的 authorization UUID"}"></textarea>
+        </label>
+        <label class="modal-field">
+          <span>默认查询时间字段</span>
+          <select id="operatorBridgeTimeType">
+            <option value="createdt" ${timeType === "createdt" ? "selected" : ""}>创建时间（createdt）</option>
+            <option value="paydt" ${timeType === "paydt" ? "selected" : ""}>付款时间（paydt）</option>
+            <option value="accountdt" ${timeType === "accountdt" ? "selected" : ""}>入账时间（accountdt）</option>
+          </select>
+        </label>
+        <p class="modal-hint">凭证仅保存在服务端 gitignored 配置文件 config/operator-bridge.json 中，不会写入前端代码仓库或向前端明文回传。</p>
+      </div>
+    `,
+    onConfirm: async () => {
+      const token = $("operatorBridgeTokenInput")?.value?.trim() || "";
+      const nextTimeType = $("operatorBridgeTimeType")?.value || "createdt";
+      if (!token && !configured) {
+        toast("请先粘贴有效的 3.52youzai Token。", true);
+        return false;
+      }
+      try {
+        const res = await fetch("/local/operator/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(token ? { token } : {}),
+            timeType: nextTimeType
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data?.success === false) {
+          throw new Error(data?.message || `HTTP ${res.status}`);
+        }
+        state.operatorBridgeStatus = data;
+        closeToolModal();
+        if (state.activeTool === "order") renderToolContent();
+        toast("3.52youzai 接入配置已保存。");
+        return true;
+      } catch (error) {
+        toast(`保存失败：${error.message}`, true);
+        return false;
+      }
+    }
+  });
+}
+
+async function loadTaobaoBindGuardStatus(options = {}) {
+  try {
+    const res = await fetch("/local/alimama/guard/status", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    state.taobaoBindGuardStatus = data || null;
+    if (data?.prefixProfile && window.YouChatOrderMatcher?.setLearnedOrderPrefixes) {
+      window.YouChatOrderMatcher.setLearnedOrderPrefixes(data.prefixProfile);
+    }
+    if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    return state.taobaoBindGuardStatus;
+  } catch (error) {
+    if (!options.silent) toast(`读取自动查单闭环状态失败：${error.message}`, true);
+    return null;
+  }
+}
+
+async function triggerTaobaoBindGuardAction(endpoint, successMsg) {
+  try {
+    const res = await fetch(endpoint, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok || data?.success === false) {
+      throw new Error(data?.message || `HTTP ${res.status}`);
+    }
+    state.taobaoBindGuardStatus = data.status || data;
+    if (state.taobaoBindGuardStatus?.prefixProfile && window.YouChatOrderMatcher?.setLearnedOrderPrefixes) {
+      window.YouChatOrderMatcher.setLearnedOrderPrefixes(state.taobaoBindGuardStatus.prefixProfile);
+    }
+    if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    toast(successMsg || "操作完成。");
+  } catch (error) {
+    toast(`执行失败：${error.message}`, true);
+  }
+}
+
+async function triggerTaobaoBindGuardRetry(payload = {}) {
+  try {
+    const res = await fetch("/local/alimama/guard/retry", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-    const text = await response.text();
-    const parsed = parsePayload(text);
-
-    log("AI relay chat/completions", {
-      status: response.status,
-      ms: Date.now() - started,
-      baseUrl: state.aiBaseUrl,
-      model: state.aiModel,
-      response: summarize(maskAiPayload(parsed))
-    });
-
-    if (!response.ok) throw new Error(getMessage(parsed) || `HTTP ${response.status}`);
-
-    const suggestions = extractAiReplies(parsed);
-    if (!suggestions.length) throw new Error("AI did not return suggestion content");
-    if (options.expectedKey && !isCurrentAutoSuggestionKey(options.expectedKey)) return;
-    const fallbackSuggestions = suggestions.length >= 2 ? suggestions : buildLocalSuggestionVariants(suggestions[0]);
-    appendAiSuggestions(mergeAiSuggestions(skillSuggestion, fallbackSuggestions), { silent });
-  } catch (error) {
-    if (skillSuggestion && (!options.expectedKey || isCurrentAutoSuggestionKey(options.expectedKey))) appendAiSuggestions([skillSuggestion], { silent: true });
-    if (silent) {
-      log("auto ai suggestion failed", { error: error.message, source: options.source || "" });
-    } else {
-      toast(`AI suggestion failed: ${error.message}`, true);
+    const data = await res.json();
+    if (!res.ok || data?.success === false) {
+      throw new Error(data?.message || `HTTP ${res.status}`);
     }
-  } finally {
-    state.aiGenerating = false;
-    updateAiButtonState();
+    if (data.status) state.taobaoBindGuardStatus = data.status;
+    if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    toast(`已补发核验图（订单 ${payload.orderNo || ""}）`);
+  } catch (error) {
+    toast(`补发失败：${error.message}`, true);
   }
 }
 
-async function generateAutoAiSuggestion(expectedKey, options = {}) {
-  const latest = getLatestAutoSuggestionMessage();
-  const key = buildAutoSuggestionKey(latest);
-  if (!key || key !== expectedKey) return;
-  if (key === state.lastAutoAiSuggestionKey || key === state.aiAutoSuggestInFlightKey) return;
-  if (state.aiGenerating) return;
-
-  state.aiAutoSuggestInFlightKey = key;
+async function handleServerRenderCertRequest(reqData = {}) {
+  const renderTaskId = String(reqData.renderTaskId || "").trim();
+  if (!renderTaskId || !window.AlimamaCertCard?.renderCertCardToCanvas) return;
   try {
-    const skillSuggestion = await maybeBuildSkillSuggestion({ autoReply: true, expectedKey: key });
-    if (!isCurrentAutoSuggestionKey(key)) return;
-    await requestAiRelaySuggestions({ silent: true, source: options.source || "auto", expectedKey: key });
-    if (!isCurrentAutoSuggestionKey(key)) return;
-    state.lastAutoAiSuggestionKey = key;
-    if (skillSuggestion && !state.aiSuggestion) appendAiSuggestion(skillSuggestion);
+    const res = window.AlimamaCertCard.renderCertCardToCanvas(reqData.payload || {}, {
+      scale: reqData.payload?.scale || 2.5,
+      mimeType: reqData.payload?.mimeType || "image/jpeg",
+      quality: reqData.payload?.quality || 0.92
+    });
+    await fetch("/local/alimama/guard/render-callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        renderTaskId,
+        ok: true,
+        dataUrl: res.dataUrl,
+        mimeType: res.mimeType || "image/jpeg",
+        model: res.model
+      })
+    });
+  } catch (error) {
+    await fetch("/local/alimama/guard/render-callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        renderTaskId,
+        ok: false,
+        error: error?.message || "render_failed"
+      })
+    }).catch(() => {});
+  }
+}
+
+async function loadAlimamaBridgeStatus(options = {}) {
+  try {
+    const query = options.probeLocal ? "?probeLocal=1" : "";
+    const res = await fetch(`/local/alimama/status${query}`, { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    state.alimamaBridgeStatus = data || null;
+    if (state.activeTool === "order") renderToolContent();
+    if (state.activeModal?.type === "alimama-bridge") renderAlimamaBridgeModalBody();
+    return state.alimamaBridgeStatus;
+  } catch (error) {
+    if (!options.silent) toast(`读取淘宝联盟助手状态失败：${error.message}`, true);
+    return null;
+  }
+}
+
+async function runAlimamaOrderLookup(keywordText = "") {
+  const raw = String(keywordText || "").trim();
+  const orderNos = raw ? (raw.match(/(?<!\d)\d{15,22}(?!\d)/g) || [raw]) : [];
+  state.alimamaLookupLoading = true;
+  if (state.activeTool === "order") renderToolContent();
+  try {
+    const res = await fetch("/local/alimama/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orderNos,
+        daysBack: orderNos.length ? 364 : 7,
+        includeDiagnosis: orderNos.length > 0
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || data?.success === false) {
+      throw new Error(data?.message || `HTTP ${res.status}`);
+    }
+    state.alimamaLookupResults = data;
+    toast(`联盟多号直查完成：命中 ${Number(data.total || 0)} 条订单`);
+  } catch (error) {
+    toast(`联盟查单失败：${error.message}`, true);
   } finally {
-    if (state.aiAutoSuggestInFlightKey === key) state.aiAutoSuggestInFlightKey = "";
+    state.alimamaLookupLoading = false;
+    if (state.activeTool === "order") renderToolContent();
+  }
+}
+
+async function runAlimamaOrderDiagnose(orderNoText = "", question = "订单丢单原因查询") {
+  const cleanNo = String(orderNoText || "").trim().match(/\d{15,22}/)?.[0] || String(orderNoText || "").trim();
+  if (!cleanNo) {
+    toast("请先在搜索框输入淘宝订单号再诊断。", true);
+    return;
+  }
+  state.alimamaDiagnoseLoading = true;
+  if (state.activeTool === "order") renderToolContent();
+  try {
+    const res = await fetch("/local/alimama/diagnose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderNo: cleanNo, question })
+    });
+    const data = await res.json();
+    if (!res.ok || data?.success === false) {
+      throw new Error(data?.message || `HTTP ${res.status}`);
+    }
+    state.alimamaDiagnoseResults = data;
+    toast("联盟官方查单助手诊断完成");
+  } catch (error) {
+    toast(`官方诊断失败：${error.message}`, true);
+  } finally {
+    state.alimamaDiagnoseLoading = false;
+    if (state.activeTool === "order") renderToolContent();
+  }
+}
+
+function fillAlimamaResultReply(dataset = {}) {
+  let replyText = "";
+  if (dataset.summaryMode === "lookup-plain") {
+    replyText = state.alimamaLookupResults?.summary?.plainText || "";
+  } else if (dataset.summaryMode === "diag-plain") {
+    replyText = state.alimamaDiagnoseResults?.summary?.plainText || "";
+  } else if (dataset.idx !== undefined) {
+    const order = state.alimamaLookupResults?.orders?.[Number(dataset.idx)];
+    if (order) {
+      const title = order.title ? `（${String(order.title).slice(0, 20)}）` : "";
+      if (Number(order.refundTag || 0) === 1) {
+        replyText = `亲，帮您在后台核实到订单 ${order.orderNo}${title}存在维权/退款记录，平台会在维权完结后再按实际成交状态处理返利哦。`;
+      } else if (Number(order.tkStatus) === 13) {
+        replyText = `亲，帮您在后台核实到订单 ${order.orderNo}${title}当前状态为【${order.tkStatusText || "已失效"}】，该笔订单无法产生返利哦。`;
+      } else {
+        replyText = `亲，帮您在后台核实到订单 ${order.orderNo}${title}已跟单成功，状态为【${order.status || "已付款"}】，实付 ¥${Number(order.amount || 0).toFixed(2)}，确认收货结算后会自动返利哦。`;
+      }
+    }
+  } else if (dataset.diagIdx !== undefined) {
+    const diag = state.alimamaDiagnoseResults?.results?.[Number(dataset.diagIdx)];
+    if (diag) {
+      replyText = diag.hasRelation === false
+        ? `亲，系统核查暂未查到订单 ${diag.orderNo || ""} 的跟单记录；如下单时点过其他比价/红包链接或第三方优惠券可能导致未绑定本渠道返利哦。`
+        : `亲，淘宝 AI 诊断结果：${diag.conclusion || diag.rawText || ""}`;
+    }
+  }
+  if (!replyText) {
+    toast("未找到可填入的联盟核实话术。", true);
+    return;
+  }
+  setReplyTextContent(escapeHtml(replyText));
+  updateComposerStatus();
+  if (isMobileWorkbench()) setMobilePanel("chat");
+  else if (isTabletWorkbench()) toggleToolDrawer(false);
+  el.replyText?.focus();
+  toast("已将淘宝联盟核实话术填入输入框。");
+}
+
+function buildWorkbenchAlimamaCertResult(dataset = {}) {
+  if (!window.AlimamaCertCard) {
+    toast("核验截图模块尚未加载，请刷新页面重试。", true);
+    return null;
+  }
+  const sensitiveIds = (state.alimamaBridgeStatus?.accounts || []).map((a) => a.memberId).filter(Boolean);
+  const source = String(dataset.certSource || "");
+  let modelInput = null;
+  if (source === "lookup" && state.alimamaLookupResults) {
+    modelInput = {
+      lookupPayload: state.alimamaLookupResults,
+      targetOrderNo: dataset.orderNo || "",
+      sensitiveIds
+    };
+  } else if (source === "diag-item" && state.alimamaDiagnoseResults?.results?.[Number(dataset.diagIdx)]) {
+    modelInput = {
+      diagItem: state.alimamaDiagnoseResults.results[Number(dataset.diagIdx)],
+      question: state.alimamaDiagnoseResults.question,
+      sensitiveIds
+    };
+  } else if (source === "diag" && state.alimamaDiagnoseResults) {
+    modelInput = {
+      diagnosePayload: state.alimamaDiagnoseResults,
+      sensitiveIds
+    };
+  }
+  if (!modelInput) {
+    toast("暂无可生成核验图的诊断数据。", true);
+    return null;
+  }
+  const res = window.AlimamaCertCard.renderCertCardToCanvas(modelInput);
+  state.lastAlimamaCertResult = res;
+  return res;
+}
+
+async function copyWorkbenchAlimamaCertResult(certResult) {
+  if (!certResult || !window.AlimamaCertCard) return false;
+  const copied = await window.AlimamaCertCard.copyCertCardToClipboard(certResult, null);
+  if (copied.copied) {
+    toast("已复制脱敏盖章核验截图（媒体ID已隐藏）。");
+    return true;
+  }
+  toast("当前浏览器限制直接写入图片剪贴板，请右键图片复制、下载 PNG 或点“插入到输入框”。", true);
+  return false;
+}
+
+function downloadWorkbenchAlimamaCertResult(certResult) {
+  if (!certResult?.dataUrl) return;
+  const a = document.createElement("a");
+  a.href = certResult.dataUrl;
+  a.download = `taobao-ai-diag-${certResult.model?.orderNo || "order"}-${certResult.model?.fileSuffix || Date.now()}.png`;
+  a.click();
+}
+
+function insertAlimamaCertIntoComposer(dataset = {}) {
+  const res = dataset.__certResult || buildWorkbenchAlimamaCertResult(dataset);
+  if (!res?.dataUrl) return;
+  const file = dataUrlToFile(res.dataUrl, `taobao-ai-diag-${res.model?.orderNo || "order"}.png`);
+  if (!file) {
+    toast("核验截图转换失败。", true);
+    return;
+  }
+  if (isMobileWorkbench()) setMobilePanel("chat");
+  else if (isTabletWorkbench()) toggleToolDrawer(false);
+  insertInlineImagesAtCursor([file]);
+  updateComposerStatus();
+  el.replyText?.focus();
+  toast("已将淘宝 AI 诊断核验图插入客户聊天输入框。");
+}
+
+function previewAlimamaCertModal(dataset = {}) {
+  const res = buildWorkbenchAlimamaCertResult(dataset);
+  if (!res?.dataUrl) return;
+  openToolModal({
+    type: "alimama-cert-preview",
+    size: "wide",
+    title: `淘宝 AI 订单诊断（${res.model?.orderNo || ""}）`,
+    confirmText: "插入到输入框",
+    body: `
+      <div class="alimama-cert-preview-box">
+        <div class="alimama-cert-preview-stage">
+          <img src="${escapeAttr(res.dataUrl)}" alt="淘宝 AI 订单诊断截图" />
+        </div>
+        <div class="alimama-cert-preview-actions">
+          <span class="muted">已自动隐藏媒体 memberId 并加盖核验章</span>
+          <div class="order-lookup-notice-actions">
+            <button class="mini-action ghost" type="button" data-client-modal-action="alimama-cert-download">下载 PNG</button>
+            <button class="mini-action primary" type="button" data-client-modal-action="alimama-cert-copy">复制图片</button>
+          </div>
+        </div>
+      </div>
+    `,
+    onConfirm: async () => {
+      await insertAlimamaCertIntoComposer({ __certResult: res });
+      closeToolModal();
+      return true;
+    }
+  });
+}
+
+async function triggerAlimamaModalAction(payload = {}) {
+  try {
+    const res = await fetch("/local/alimama/account-action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || data?.success === false) {
+      throw new Error(data?.message || `HTTP ${res.status}`);
+    }
+    await loadAlimamaBridgeStatus({ probeLocal: true, silent: true });
+    toast(
+      payload.action === "open_login"
+        ? "已唤起 Windows 助手登录/滑块窗口"
+        : (payload.action === "sync_from_win"
+          ? "已触发从 Windows 助手同步最新授权到 Docker 容器"
+          : "已刷新联盟账号保活状态")
+    );
+  } catch (error) {
+    toast(`操作失败：${error.message}`, true);
+  }
+}
+
+function buildAlimamaModalBodyHtml() {
+  const status = state.alimamaBridgeStatus || {};
+  const guard = state.taobaoBindGuardStatus || {};
+  const gSet = guard.settings || { enabled: true, sendReasonText: true, cooldownMinutes: 60, triggerMarkers: ["1e67c16aab15424eb6a8776443087c88.png"] };
+  const gStats = guard.stats || {};
+  const gLogs = Array.isArray(guard.recentLogs) ? guard.recentLogs.slice(0, 6) : [];
+  const prof = guard.prefixProfile || {};
+  const tbSummary = prof.taobao?.summaryLabel || "19位 [19:51*, 19:33*]";
+  const dySummary = prof.douyin?.summaryLabel || "19位 [19:69*, 19:50*]";
+  const jdSummary = prof.jd?.summaryLabel || "16/15位 [16:36*, 16:35*]";
+  const pddSummary = prof.pdd?.summaryLabel || "22位 连字符(6-15)";
+  const accounts = Array.isArray(status.accounts) ? status.accounts : [];
+  const counts = status.counts || {};
+  const modeLabels = {
+    "win-uplink": "Windows 助手实时上报在线",
+    "local-direct": "本机 Windows 助手直连",
+    "docker-cookie": "Docker 容器独立保活直连（纯内网互通）",
+    offline: "桌面助手未连接"
+  };
+  const activeEngine = status.executionEngine || status.mode;
+  return `
+    <div class="operator-bridge-sheet">
+      <div class="user-edit-current">
+        <div>
+          <strong>执行引擎：${escapeHtml(modeLabels[activeEngine] || modeLabels[status.mode] || "未连接")}</strong>
+          <span>在线 ${Number(counts.onlineCount || 0)}/${Number(counts.enabledCount || 0)} · Docker 已同步授权 ${Number(counts.dockerOnlineCount || 0)} 个${counts.sliderCount ? ` · ${counts.sliderCount} 个待手动滑块` : ""}</span>
+        </div>
+        <div class="order-lookup-notice-actions">
+          ${status.hasStreamWorker ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-sync-win">拉取Win授权</button>` : ""}
+          <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-docker">容器巡检</button>
+          <button class="mini-action" type="button" data-client-modal-action="alimama-check-all">全检</button>
+          <button class="mini-action primary" type="button" data-client-modal-action="alimama-open-console">独立查单台</button>
+        </div>
+      </div>
+      <div class="bind-guard-switches" style="margin-bottom:8px;">
+        <label class="check-inline">
+          <input id="alimamaPreferDockerToggle" type="checkbox" ${status.preferDockerLookup !== false ? "checked" : ""} />
+          <span>Docker 优先直连查单（已同步授权时纯内网闭环）</span>
+        </label>
+        <label class="check-inline">
+          <input id="alimamaDockerKeepAliveToggle" type="checkbox" ${status.dockerKeepAliveEnabled !== false ? "checked" : ""} />
+          <span>开启容器后台独立保活（约每 ${Number(status.dockerKeepAliveIntervalMinutes || 9)} 分钟）</span>
+        </label>
+      </div>
+      <div class="bind-guard-box">
+        <div class="order-ai-analysis-head">
+          <strong>订单绑定失败自动查单闭环（5分钟信号联动）</strong>
+          <div class="order-lookup-notice-actions">
+            <button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-sample">立即采样前缀</button>
+            <button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-scan">立即巡检</button>
+            <button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-clear-cooldown">清空冷却</button>
+          </div>
+        </div>
+        <div class="bind-guard-switches">
+          <label class="check-inline">
+            <input id="guardEnabledToggle" type="checkbox" ${gSet.enabled !== false ? "checked" : ""} />
+            <span>开启失效图信号自动查单并发图</span>
+          </label>
+          <label class="check-inline">
+            <input id="guardSendTextToggle" type="checkbox" ${gSet.sendReasonText !== false ? "checked" : ""} />
+            <span>同时发送文字原因说明</span>
+          </label>
+        </div>
+        <div class="bind-guard-grid">
+          <label class="modal-field">
+            <span>防刷屏冷却（同单号/分钟）</span>
+            <input id="guardCooldownInput" type="number" min="1" max="1440" value="${escapeAttr(gSet.cooldownMinutes || 60)}" />
+          </label>
+          <label class="modal-field">
+            <span>触发信标（失效图文件名/URL）</span>
+            <input id="guardMarkerInput" type="text" value="${escapeAttr((gSet.triggerMarkers || []).join(", "))}" />
+          </label>
+        </div>
+        <div class="bind-guard-prefixes">
+          <span>淘宝(${Number(prof.taobao?.sampledCount || 0)})：<b>${escapeHtml(tbSummary)}</b></span>
+          <span>抖音(${Number(prof.douyin?.sampledCount || 0)})：<b>${escapeHtml(dySummary)}</b></span>
+          <span>京东(${Number(prof.jd?.sampledCount || 0)})：<b>${escapeHtml(jdSummary)}</b> · 拼多多(${Number(prof.pdd?.sampledCount || 0)})：<b>${escapeHtml(pddSummary)}</b></span>
+          <span>累计发图 <b>${Number(gStats.sentImageCount || 0)}</b> 次 · 拦截冷却 ${Number(gStats.skippedCooldownCount || 0)} · 跳过非淘宝 ${Number(gStats.skippedNonTaobaoCount || 0)}</span>
+        </div>
+        ${gLogs.length ? `
+          <div class="bind-guard-logs">
+            ${gLogs.map((item) => `
+              <div class="bind-guard-log-row is-${escapeAttr(item.status || "info")}">
+                <span>[${escapeHtml((item.at || "").slice(11, 19))}] <b>${escapeHtml(item.contactName || "")}</b> ${item.orderNo ? `(${escapeHtml(item.orderNo)})` : ""}：${escapeHtml(item.detail || item.reason || item.status)}</span>
+                <span style="display:inline-flex;gap:8px;align-items:center;">
+                  ${item.orderNo && item.contactId ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-retry" data-contact-id="${escapeAttr(item.contactId)}" data-contact-name="${escapeAttr(item.contactName || "")}" data-order-no="${escapeAttr(item.orderNo)}">重发图</button>` : ""}
+                  ${item.imageUrl ? `<a href="${escapeAttr(item.imageUrl)}" target="_blank" rel="noopener noreferrer">查看发图</a>` : ""}
+                </span>
+              </div>
+            `).join("")}
+          </div>
+        ` : `<div class="muted" style="font-size:11.5px;">等待捕捉 1e67c16a... 绑定失败触发信号后自动展示流水。</div>`}
+      </div>
+      <div class="alimama-modal-accounts">
+        ${accounts.length ? accounts.map((acc) => `
+          <div class="alimama-modal-acc-row">
+            <div>
+              <strong>${escapeHtml(acc.label || acc.mmNick || acc.id)}</strong>
+              <span class="muted"> · ${escapeHtml(acc.mmNick || acc.loginIdMask || acc.source)} · ${escapeHtml(acc.statusText || acc.status)}</span>
+            </div>
+            <div class="order-lookup-notice-actions">
+              <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-one" data-account-id="${escapeAttr(acc.id)}">检测</button>
+              ${acc.source !== "docker_cookie" ? `<button class="mini-action ${acc.status === "needs_slider" || acc.status === "expired" ? "primary" : "ghost"}" type="button" data-client-modal-action="alimama-open-login" data-account-id="${escapeAttr(acc.id)}">${acc.status === "needs_slider" ? "去滑块" : "打开窗口"}</button>` : ""}
+            </div>
+          </div>
+        `).join("") : `<p class="modal-hint">暂无在线淘宝联盟账号。请运行 Windows 版「淘宝联盟多号查单助手」并在设置中上报到本服务地址，或点击右上角“独立查单台”配置容器兜底 Cookie。</p>`}
+      </div>
+      <label class="modal-field">
+        <span>本机 Windows 助手直连地址（同机部署时生效）</span>
+        <input id="alimamaLocalHelperUrlInput" type="text" value="${escapeAttr(status.localHelperUrl || "http://127.0.0.1:18765")}" />
+      </label>
+      <label class="modal-field">
+        <span>桥接密钥 bridgeKey（可选，留空保持不变）</span>
+        <input id="alimamaBridgeKeyInput" type="password" placeholder="${status.bridgeKeyConfigured ? "已设置密钥，留空表示不修改" : "可选：与 Win 助手上填写的密钥一致"}" />
+      </label>
+    </div>
+  `;
+}
+
+function renderAlimamaBridgeModalBody() {
+  if (state.activeModal?.type !== "alimama-bridge" || !el.toolModalBody) return;
+  el.toolModalBody.innerHTML = buildAlimamaModalBodyHtml();
+}
+
+function showAlimamaBridgeModal() {
+  loadAlimamaBridgeStatus({ probeLocal: true, silent: true });
+  loadTaobaoBindGuardStatus({ silent: true });
+  openToolModal({
+    type: "alimama-bridge",
+    size: "wide",
+    title: "淘宝联盟多账号状态与查单联动",
+    confirmText: "保存桥接设置",
+    body: buildAlimamaModalBodyHtml(),
+    onConfirm: async () => {
+      const localHelperUrl = $("alimamaLocalHelperUrlInput")?.value?.trim() || "";
+      const bridgeKey = $("alimamaBridgeKeyInput")?.value?.trim() || "";
+      const preferDockerLookup = $("alimamaPreferDockerToggle") ? Boolean($("alimamaPreferDockerToggle").checked) : true;
+      const dockerKeepAliveEnabled = $("alimamaDockerKeepAliveToggle") ? Boolean($("alimamaDockerKeepAliveToggle").checked) : true;
+      const guardEnabled = Boolean($("guardEnabledToggle")?.checked);
+      const sendReasonText = Boolean($("guardSendTextToggle")?.checked);
+      const cooldownMinutes = Math.max(1, Number($("guardCooldownInput")?.value || 60));
+      const triggerMarkers = String($("guardMarkerInput")?.value || "")
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      try {
+        const [res, guardRes] = await Promise.all([
+          fetch("/local/alimama/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              localHelperUrl,
+              preferDockerLookup,
+              dockerKeepAliveEnabled,
+              ...(bridgeKey ? { bridgeKey } : {})
+            })
+          }),
+          fetch("/local/alimama/guard/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: guardEnabled,
+              sendReasonText,
+              cooldownMinutes,
+              ...(triggerMarkers.length ? { triggerMarkers } : {})
+            })
+          })
+        ]);
+        const data = await res.json();
+        const guardData = await guardRes.json().catch(() => null);
+        if (!res.ok || data?.success === false) {
+          throw new Error(data?.message || `HTTP ${res.status}`);
+        }
+        state.alimamaBridgeStatus = data;
+        if (guardData?.success) state.taobaoBindGuardStatus = guardData;
+        closeToolModal();
+        if (state.activeTool === "order") renderToolContent();
+        toast("淘宝多号查单与自动闭环配置已保存。");
+        return true;
+      } catch (error) {
+        toast(`保存失败：${error.message}`, true);
+        return false;
+      }
+    }
+  });
+}
+
+function computeActiveConversationOrderMatches(messages = state.messages) {
+  const matcher = window.YouChatOrderMatcher;
+  if (!matcher || !Array.isArray(messages) || !messages.length) return null;
+  const orders = getMergedKnownOrdersForActiveContact();
+  return matcher.matchConversationMessagesToOrders(messages, orders, { getMessageKey });
+}
+
+function renderChatOrderChainBar(matchResult) {
+  const summary = matchResult?.summary;
+  if (!summary || summary.totalOrderMessages <= 0) return "";
+  const pills = [];
+  if (summary.refundedCount > 0) pills.push(`<span class="chat-order-chain-pill is-danger">已退款 ${summary.refundedCount}</span>`);
+  if (summary.rightsCount > 0) pills.push(`<span class="chat-order-chain-pill is-danger">维权 ${summary.rightsCount}</span>`);
+  if (summary.reclaimedCount > 0) pills.push(`<span class="chat-order-chain-pill is-danger">回收/扣回 ${summary.reclaimedCount}</span>`);
+  if (summary.invalidCount > 0) pills.push(`<span class="chat-order-chain-pill is-warn">失效 ${summary.invalidCount}</span>`);
+  if (summary.paidCount > 0) pills.push(`<span class="chat-order-chain-pill is-info">已付款 ${summary.paidCount}</span>`);
+  if (summary.receivedCount > 0) pills.push(`<span class="chat-order-chain-pill is-info">已收货 ${summary.receivedCount}</span>`);
+  if (summary.settledCount > 0) pills.push(`<span class="chat-order-chain-pill is-success">已结算 ${summary.settledCount}</span>`);
+  if (summary.unmatchedPaymentCount > 0 && !pills.length) {
+    pills.push(`<span class="chat-order-chain-pill is-warn">待匹配付款消息 ${summary.unmatchedPaymentCount}</span>`);
+  }
+  const hasCached = Boolean(getMergedKnownOrdersForActiveContact().length);
+  return `
+    <div class="chat-order-chain-bar">
+      <div class="chat-order-chain-summary">
+        <span>识别订单线索 <b>${summary.totalOrderMessages}</b> 条</span>
+        ${pills.join("")}
+      </div>
+      <button class="mini-action ghost" type="button" data-action="sync-chat-order-status" title="拉取并核对本会话关联订单的最新付款/退款/收货/回收状态">
+        ${hasCached ? "刷新订单状态" : "核对订单状态"}
+      </button>
+    </div>
+  `;
+}
+
+function renderMessageOrderStrip(orderMatch, msgKey) {
+  if (!orderMatch) return "";
+  const signal = orderMatch.signal || {};
+  const seqText = orderMatch.attemptTotal > 1 ? `第${orderMatch.attemptIndex}/${orderMatch.attemptTotal}次` : "";
+  const matcher = window.YouChatOrderMatcher;
+
+  if (orderMatch.matchedOrders?.length) {
+    const badges = orderMatch.matchedOrders.map((hit) => {
+      const lifecycle = hit.lifecycle || { shortLabel: "已匹配", tone: "info", label: "已匹配" };
+      const order = hit.order || {};
+      const platformName = order.platformName || matcher?.PLATFORM_LABELS?.[order.platformKey] || "";
+      const shortOrder = hit.orderNo ? `…${String(hit.orderNo).slice(-6)}` : "";
+      const titleTip = order.title ? String(order.title).slice(0, 18) : "";
+      const metaParts = [
+        platformName,
+        hit.matchType === "guessed" ? `猜单 ${hit.confidence}% ${shortOrder}`.trim() : "",
+        hit.matchType === "guessed" && titleTip ? titleTip : ""
+      ].filter(Boolean);
+      const tooltip = [
+        `状态：${lifecycle.label}`,
+        hit.orderNo ? `单号：${hit.orderNo}` : "",
+        platformName ? `平台：${platformName}` : "",
+        hit.reasons?.length ? `依据：${hit.reasons.join("、")}` : "",
+        order.title ? `商品：${order.title}` : "",
+        "点击在订单栏定位详情"
+      ].filter(Boolean).join("\n");
+
+      return `
+        <button class="msg-order-status-badge is-tone-${escapeAttr(lifecycle.tone || "info")}" type="button" data-msg-action="lookup-order" data-order-no="${escapeAttr(hit.orderNo || "")}" data-msg-key="${escapeAttr(msgKey)}" title="${escapeAttr(tooltip)}">
+          ${seqText ? `<span class="badge-seq">${escapeHtml(seqText)}</span>` : ""}
+          <span>${escapeHtml(lifecycle.shortLabel || lifecycle.label)}</span>
+          ${metaParts.length ? `<span class="badge-meta">${escapeHtml(metaParts.join(" · "))}</span>` : ""}
+        </button>
+      `;
+    });
+    return `<div class="msg-order-strip">${badges.join("")}</div>`;
+  }
+
+  if (signal.isOrderNumberFreePayment) {
+    const clueParts = [
+      signal.platformHint?.primaryLabel && signal.platformHint.confidence !== "low" ? signal.platformHint.primaryLabel : "",
+      signal.payAmount !== null ? `付¥${signal.payAmount}` : "",
+      signal.rebateAmount !== null ? `补¥${signal.rebateAmount}` : "",
+      signal.productTitle ? signal.productTitle.slice(0, 14) : ""
+    ].filter(Boolean);
+    return `
+      <div class="msg-order-strip">
+        <button class="msg-order-status-badge is-tone-guess" type="button" data-msg-action="guess-order" data-msg-key="${escapeAttr(msgKey)}" title="该付款消息未带单号，点击按商品/金额/时间自动猜单检索">
+          ${seqText ? `<span class="badge-seq">${escapeHtml(seqText)}</span>` : ""}
+          <span>猜单查单</span>
+          ${clueParts.length ? `<span class="badge-meta">${escapeHtml(clueParts.join(" · "))}</span>` : ""}
+        </button>
+      </div>
+    `;
+  }
+
+  if (signal.hasOrderNo && seqText) {
+    return `
+      <div class="msg-order-strip">
+        <button class="msg-order-status-badge is-tone-neutral" type="button" data-msg-action="lookup-order" data-order-no="${escapeAttr(signal.orderNos[0])}" data-msg-key="${escapeAttr(msgKey)}" title="点击检索订单状态">
+          <span class="badge-seq">${escapeHtml(seqText)}</span>
+          <span>${escapeHtml(signal.platformHint?.primaryLabel || "订单")} · 点击核对状态</span>
+        </button>
+      </div>
+    `;
+  }
+
+  return "";
+}
+
+async function fetchOrdersForLookup(userName, orderType, keyword, contactId, size = 20) {
+  const payload = await api("/Order/GetPageList", {
+    userName,
+    orderType,
+    orderDeviceType: state.orderDeviceType,
+    current: 1,
+    size,
+    keyword,
+    contactId
+  });
+  const rows = getRecords(payload).map((row) => normalizeOrder({ orderType, ...row }));
+  return {
+    rows,
+    total: getTotal(payload)
+  };
+}
+
+async function lookupOrderNumberInPanel(orderNo, options = {}) {
+  const cleanNo = normalizeOrderNo(orderNo);
+  if (!cleanNo) return;
+  const matcher = window.YouChatOrderMatcher;
+  const contact = state.activeContact;
+  const contactId = getContactId(contact);
+  const userName = getContactUserName(contact);
+  const msgKey = options.msgKey || "";
+  const msgIdx = msgKey
+    ? state.messages.findIndex((item, idx) => getMessageKey(item, idx) === msgKey)
+    : state.messages.findIndex((item) => String(item?.content || "").includes(cleanNo));
+
+  const knownOrders = getMergedKnownOrdersForActiveContact();
+  const cachedHit = knownOrders.find((item) => (
+    [item.orderNo, item.parentOrderNo, item.childOrderNo].some((val) => {
+      const normalized = normalizeOrderNo(val);
+      return normalized && (normalized === cleanNo || normalized.includes(cleanNo) || cleanNo.includes(normalized));
+    })
+  ));
+
+  const cachedPlatformKey = cachedHit ? getOrderRecordPlatformKey(cachedHit) : "";
+  const inferred = matcher
+    ? matcher.inferPlatformFromMessageContext(state.messages, msgIdx, cleanNo, {
+      knownOrderPlatformKey: cachedPlatformKey,
+      explicitPlatformKey: options.explicitPlatformKey || "",
+      statePlatformKey: getOrderPlatformKey(state.orderType)
+    })
+    : {
+      primaryOrderType: Number(state.orderType || 0),
+      primaryLabel: orderTypeLabel(state.orderType),
+      candidates: ORDER_TYPES.map((t) => ({ orderType: t.value, label: t.label }))
+    };
+
+  state.orderKeyword = cleanNo;
+  state.orderPage = 1;
+  state.orderAbnormalOnly = false;
+  state.highlightedOrderNo = cleanNo;
+  state.orderLookupAiResult = null;
+  if (Number.isFinite(inferred.primaryOrderType)) {
+    state.orderType = inferred.primaryOrderType;
+  }
+
+  if (cachedHit) {
+    state.orders = [cachedHit];
+    state.orderTotal = 1;
+    state.orderContactId = contactId;
+    state.orderLookupNotice = {
+      tone: "success",
+      text: `已自动识别【${inferred.primaryLabel}】并命中缓存单号（${inferred.reason}）`
+    };
+    setToolTab("order", { skipLoad: true });
+    toast(`已在【${inferred.primaryLabel}】定位单号：${cleanNo}`);
+    return;
+  }
+
+  state.orderLookupNotice = {
+    tone: "",
+    text: `正在结合上下文识别【${inferred.primaryLabel}】并检索单号...`
+  };
+  setToolTab("order", { skipLoad: true });
+
+  if (!userName) {
+    loadOrders(1);
+    return;
+  }
+
+  try {
+    const primaryRes = await fetchOrdersForLookup(userName, state.orderType, cleanNo, contactId, 10);
+    if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+
+    let hitOrderType = state.orderType;
+    let finalRows = primaryRes.rows;
+    let finalTotal = primaryRes.total;
+    const probedLabels = [orderTypeLabel(state.orderType)];
+
+    if (!finalRows.length && matcher?.inferPlatformFromMessageContext) {
+      const fallbacks = inferred.candidates
+        .filter((cand) => Number(cand.orderType) !== Number(state.orderType))
+        .slice(0, 3);
+      for (const cand of fallbacks) {
+        if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+        probedLabels.push(cand.label);
+        try {
+          const probeRes = await fetchOrdersForLookup(userName, cand.orderType, cleanNo, contactId, 10);
+          if (probeRes.rows.length) {
+            hitOrderType = cand.orderType;
+            finalRows = probeRes.rows;
+            finalTotal = probeRes.total;
+            break;
+          }
+        } catch {
+          // Ignore single fallback platform probe errors.
+        }
+      }
+    }
+
+    if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+    state.orderType = hitOrderType;
+    state.orders = finalRows;
+    state.orderTotal = finalTotal;
+    state.orderPage = 1;
+    state.orderContactId = contactId;
+
+    if (finalRows.length) {
+      const existing = getOrderCacheForContact(contact)?.allOrders || [];
+      storeOrderCacheForContact(contact, [...existing, ...finalRows], ["youchat"]);
+      const lifecycle = matcher?.classifyOrderLifecycle?.(finalRows[0]);
+      state.orderLookupNotice = {
+        tone: "success",
+        text: `已自动定位【${orderTypeLabel(hitOrderType)}】${lifecycle ? ` · ${lifecycle.label}` : ""}（${probedLabels.length > 1 ? `已自动从 ${probedLabels.join(" → ")} 纠偏命中` : inferred.reason}）`
+      };
+      renderToolContent();
+      renderMessagesPreservingScroll();
+      toast(`已在【${orderTypeLabel(hitOrderType)}】找到单号：${cleanNo}`);
+    } else {
+      state.orderLookupNotice = {
+        tone: "warn",
+        text: `已自动排查 ${probedLabels.join(" / ")}，暂未查到单号 ${cleanNo}`,
+        canAiAnalyze: Boolean(state.aiEnabled && hasUsableAiKey()),
+        orderNo: cleanNo,
+        msgKey
+      };
+      renderToolContent();
+      toast(`已排查 ${probedLabels.join(" / ")} 暂未查到该单号`, true);
+    }
+  } catch (error) {
+    state.orderLookupNotice = {
+      tone: "warn",
+      text: `查单请求失败：${error.message}`,
+      canAiAnalyze: Boolean(state.aiEnabled && hasUsableAiKey()),
+      orderNo: cleanNo,
+      msgKey
+    };
+    renderToolContent();
+    toast(`订单接口失败：${error.message}`, true);
+  }
+}
+
+async function guessAndLookupOrderForMessage(msgKey) {
+  const matcher = window.YouChatOrderMatcher;
+  const contact = state.activeContact;
+  const contactId = getContactId(contact);
+  const userName = getContactUserName(contact);
+  const msgIdx = state.messages.findIndex((item, idx) => getMessageKey(item, idx) === msgKey);
+  if (!matcher || msgIdx < 0 || !contact || !userName) {
+    toast("无法定位消息或客户信息。", true);
+    return;
+  }
+
+  const msg = state.messages[msgIdx];
+  const signal = matcher.extractPaymentSignalFromMessage(msg, state.messages, msgIdx);
+  const hint = signal.platformHint || {};
+  if (Number.isFinite(hint.primaryOrderType)) {
+    state.orderType = hint.primaryOrderType;
+  }
+  state.orderAbnormalOnly = false;
+  state.orderLookupAiResult = null;
+  state.orderLookupNotice = {
+    tone: "",
+    text: `正在结合${signal.productTitle ? `「${signal.productTitle.slice(0, 14)}」` : "商品名"}、实付金额与时间自动猜单...`,
+    msgKey
+  };
+  setToolTab("order", { skipLoad: true });
+
+  try {
+    const collected = [...getMergedKnownOrdersForActiveContact()];
+    const candidateTypes = (hint.candidates || [])
+      .slice(0, 2)
+      .map((c) => c.orderType)
+      .filter((v) => Number.isFinite(v));
+    if (!candidateTypes.length) candidateTypes.push(Number(state.orderType || 0));
+
+    for (const ot of candidateTypes) {
+      if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+      try {
+        const res = await fetchOrdersForLookup(userName, ot, "", contactId, 30);
+        if (res.rows.length) collected.push(...res.rows);
+      } catch {
+        // Continue next platform candidate.
+      }
+    }
+
+    const searchKw = signal.productTitle ? matcher.extractSearchKeywordFromTitle(signal.productTitle) : "";
+    if (searchKw) {
+      for (const ot of candidateTypes.slice(0, 1)) {
+        if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+        try {
+          const kwRes = await fetchOrdersForLookup(userName, ot, searchKw, contactId, 20);
+          if (kwRes.rows.length) collected.push(...kwRes.rows);
+        } catch {
+          // Ignore optional title search failure.
+        }
+      }
+    }
+
+    if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+    storeOrderCacheForContact(contact, collected, ["youchat"]);
+    const allKnown = getMergedKnownOrdersForActiveContact();
+    const matchResult = matcher.matchConversationMessagesToOrders(state.messages, allKnown, { getMessageKey });
+    const entry = matchResult.byMsgKey?.[msgKey];
+    const bestHit = entry?.primaryMatch;
+
+    if (bestHit?.order) {
+      const matchedOrder = bestHit.order;
+      const ot = matcher.PLATFORM_KEY_TO_ORDER_TYPE[getOrderRecordPlatformKey(matchedOrder)] ?? state.orderType;
+      state.orderType = ot;
+      state.orderKeyword = matchedOrder.orderNo || "";
+      state.highlightedOrderNo = matchedOrder.orderNo || "";
+      state.orders = [matchedOrder];
+      state.orderTotal = 1;
+      state.orderPage = 1;
+      state.orderContactId = contactId;
+      state.orderLookupNotice = {
+        tone: "success",
+        text: `猜单命中：${matchedOrder.orderNo}（${bestHit.lifecycle?.label || "已匹配"} · ${bestHit.reasons?.join("、") || ""}）`,
+        msgKey
+      };
+      renderToolContent();
+      renderMessagesPreservingScroll();
+      toast(`已猜中订单 ${matchedOrder.orderNo}`);
+    } else {
+      const fallbackType = candidateTypes[0] ?? state.orderType;
+      const fallbackRows = allKnown.filter((o) => (matcher.PLATFORM_KEY_TO_ORDER_TYPE[getOrderRecordPlatformKey(o)] ?? -1) === fallbackType);
+      state.orderType = fallbackType;
+      state.orderKeyword = searchKw || "";
+      state.orders = fallbackRows.slice(0, 15);
+      state.orderTotal = fallbackRows.length;
+      state.highlightedOrderNo = "";
+      state.orderLookupNotice = {
+        tone: "warn",
+        text: `未找到高置信度匹配，已列出【${orderTypeLabel(fallbackType)}】近期订单供核对`,
+        canAiAnalyze: Boolean(state.aiEnabled && hasUsableAiKey()),
+        msgKey
+      };
+      renderToolContent();
+      renderMessagesPreservingScroll();
+      toast("未自动锁定唯一订单，请在订单栏核对或使用 AI 识单分析");
+    }
+  } catch (error) {
+    state.orderLookupNotice = {
+      tone: "warn",
+      text: `猜单检索失败：${error.message}`,
+      canAiAnalyze: Boolean(state.aiEnabled && hasUsableAiKey()),
+      msgKey
+    };
+    renderToolContent();
+    toast(`猜单检索失败：${error.message}`, true);
+  }
+}
+
+async function syncActiveChatOrderStatuses(options = {}) {
+  const matcher = window.YouChatOrderMatcher;
+  const contact = state.activeContact;
+  const contactId = getContactId(contact);
+  const userName = getContactUserName(contact);
+  if (!matcher || !contact || !userName || !state.messages.length) return;
+
+  const metaKey = String(contactId || userName);
+  const meta = state.orderHydrateMeta?.[metaKey];
+  if (!options.force && meta && (meta.inFlight || Date.now() - Number(meta.hydratedAt || 0) < 60000)) {
+    return;
+  }
+  state.orderHydrateMeta[metaKey] = { ...(meta || {}), inFlight: true };
+
+  try {
+    const matchRes = computeActiveConversationOrderMatches(state.messages);
+    if (!matchRes || !matchRes.summary?.totalOrderMessages) {
+      state.orderHydrateMeta[metaKey] = { hydratedAt: Date.now(), inFlight: false };
+      return;
+    }
+
+    const platformVotes = new Map();
+    Object.values(matchRes.byMsgKey || {}).forEach((entry) => {
+      const ot = entry?.signal?.platformHint?.primaryOrderType;
+      if (Number.isFinite(ot)) platformVotes.set(ot, (platformVotes.get(ot) || 0) + 1);
+    });
+    const orderTypesToFetch = [...platformVotes.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, options.force ? 3 : 2)
+      .map(([ot]) => ot);
+    if (!orderTypesToFetch.length) orderTypesToFetch.push(Number(state.orderType || 0));
+
+    const fetched = [];
+    for (const ot of orderTypesToFetch) {
+      if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+      try {
+        const res = await fetchOrdersForLookup(userName, ot, "", contactId, 30);
+        if (res.rows.length) fetched.push(...res.rows);
+      } catch {
+        // Keep hydrating other platforms cleanly.
+      }
+    }
+
+    if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+    if (fetched.length) {
+      const existing = getOrderCacheForContact(contact)?.allOrders || [];
+      storeOrderCacheForContact(contact, [...existing, ...fetched], ["youchat"]);
+      renderMessagesPreservingScroll();
+      if (state.activeTool === "order") renderToolContent();
+    }
+    if (options.force) {
+      toast(fetched.length ? `已同步 ${fetched.length} 条近期订单状态并标记气泡。` : "近期订单暂未返回记录，可点异常扫描深查。");
+    }
+    state.orderHydrateMeta[metaKey] = { hydratedAt: Date.now(), inFlight: false };
+  } catch {
+    state.orderHydrateMeta[metaKey] = { ...(state.orderHydrateMeta[metaKey] || {}), inFlight: false };
+  }
+}
+
+function schedulePassiveOrderBadgeHydration() {
+  if (state.orderHydrateTimer) window.clearTimeout(state.orderHydrateTimer);
+  const contact = state.activeContact;
+  const userName = getContactUserName(contact);
+  if (!contact || !userName || !state.messages.length || !window.YouChatOrderMatcher) return;
+
+  const hasOrderCues = state.messages.some((msg, idx) => {
+    const sig = window.YouChatOrderMatcher.extractPaymentSignalFromMessage(msg, state.messages, idx);
+    return sig.hasOrderNo || sig.isOrderNumberFreePayment;
+  });
+  if (!hasOrderCues) return;
+
+  state.orderHydrateTimer = window.setTimeout(() => {
+    syncActiveChatOrderStatuses({ force: false });
+  }, 550);
+}
+
+async function runAiOrderDisambiguation(contextInfo = {}) {
+  if (!state.aiEnabled || !hasUsableAiKey()) {
+    toast("请先在右上角启用 AI 并配置 API 密钥。", true);
+    return;
+  }
+  if (state.orderLookupAiLoading) return;
+  const contactId = getContactId(state.activeContact);
+  const matcher = window.YouChatOrderMatcher;
+  const msgIdx = contextInfo.msgKey
+    ? state.messages.findIndex((item, idx) => getMessageKey(item, idx) === contextInfo.msgKey)
+    : Math.max(0, state.messages.length - 1);
+  const startIdx = Math.max(0, (msgIdx >= 0 ? msgIdx : state.messages.length - 1) - 6);
+  const endIdx = Math.min(state.messages.length, startIdx + 12);
+  const snippetLines = state.messages.slice(startIdx, endIdx).map((m) => (
+    `[${m.time || "-"}] ${m.direction === "incoming" ? "客户" : m.isRobot ? "机器人" : "客服"}: ${String(m.cardTitle || m.content || "").slice(0, 160)}`
+  ));
+
+  const candidateOrders = getMergedKnownOrdersForActiveContact().slice(0, 15).map((o) => ({
+    orderNo: o.orderNo,
+    platform: o.platformName || getOrderRecordPlatformKey(o),
+    title: String(o.title || "").slice(0, 48),
+    amount: o.amount,
+    rebate: o.buyerRebate,
+    status: o.status,
+    paidAt: o.paidAt || o.createdAt
+  }));
+
+  state.orderLookupAiLoading = true;
+  renderToolContent();
+
+  try {
+    const payload = {
+      ...getAiRelayBasePayload(0.2),
+      messages: [
+        {
+          role: "system",
+          content: [
+            "你是电商返利客服的订单识别专家。请结合聊天上下文和候选订单列表，判断目标消息对应的电商平台与最可能的订单状态。",
+            "重点区分淘宝(taobao)、抖音(douyin)、拼多多(pdd)、京东(jd)、快手(kuaishou)，并注意拍下退款后重新下单的场景。",
+            "严格返回 JSON 对象：{\"platformKey\":\"douyin|taobao|pdd|jd|kuaishou|vip|meituan|eleme\",\"platformLabel\":\"平台中文名\",\"matchedOrderNo\":\"若命中填写单号否则空\",\"searchKeyword\":\"建议搜索的商品名关键词\",\"summary\":\"不超过90字的清晰结论\"}"
+          ].join("\n")
+        },
+        {
+          role: "user",
+          content: [
+            `目标线索单号: ${contextInfo.orderNo || "(消息中无单号)"}`,
+            "--- 聊天上下文 ---",
+            ...snippetLines,
+            "--- 已缓存候选订单 ---",
+            candidateOrders.length ? JSON.stringify(candidateOrders) : "(当前暂无已加载候选订单)"
+          ].join("\n")
+        }
+      ]
+    };
+
+    const response = await fetchWithTimeout("/ai/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }, 30000, "AI 识单分析");
+    const rawText = await response.text();
+    const parsed = parsePayload(rawText);
+    if (!response.ok) throw new Error(formatAiErrorMessage(parsed, response.status));
+    if (String(getContactId(state.activeContact) || "") !== String(contactId || "")) return;
+
+    const replyContent = String(
+      parsed?.choices?.[0]?.message?.content
+      || parsed?.data?.choices?.[0]?.message?.content
+      || parsed?.content
+      || ""
+    ).trim();
+    const jsonMatch = replyContent.match(/\{[\s\S]*\}/);
+    let structured = null;
+    if (jsonMatch) {
+      try {
+        structured = JSON.parse(jsonMatch[0]);
+      } catch {
+        structured = null;
+      }
+    }
+
+    state.orderLookupAiResult = {
+      platformKey: String(structured?.platformKey || "").trim(),
+      platformLabel: String(structured?.platformLabel || matcher?.PLATFORM_LABELS?.[structured?.platformKey] || "").trim(),
+      matchedOrderNo: normalizeOrderNo(structured?.matchedOrderNo || ""),
+      searchKeyword: String(structured?.searchKeyword || "").trim(),
+      summary: String(structured?.summary || replyContent || "AI 已完成分析。").trim()
+    };
+  } catch (error) {
+    toast(`AI 识单分析失败：${error.message}`, true);
+  } finally {
+    state.orderLookupAiLoading = false;
+    if (state.activeTool === "order") renderToolContent();
+  }
+}
+
+function syncScrollBottomButton() {
+  if (!el.scrollBottomBtn || !el.messageList) return;
+  const hasMessages = Boolean(state.messages && state.messages.length);
+  const gap = el.messageList.scrollHeight - el.messageList.clientHeight - el.messageList.scrollTop;
+  el.scrollBottomBtn.classList.toggle("is-hidden", !hasMessages || gap <= 160);
+}
+
+function applyToolPaneCollapsed() {
+  const workbench = $("workbenchView");
+  const collapsed = Boolean(state.toolPaneCollapsed);
+  workbench?.classList.toggle("is-tool-collapsed", collapsed);
+  if (el.toggleToolPaneBtn) {
+    el.toggleToolPaneBtn.classList.toggle("is-active", collapsed);
+    el.toggleToolPaneBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+    el.toggleToolPaneBtn.title = collapsed ? "展开右侧工具栏 (Ctrl+\\)" : "收起右侧工具栏 / 专注聊天 (Ctrl+\\)";
+  }
+}
+
+function toggleToolPaneCollapsed() {
+  state.toolPaneCollapsed = !state.toolPaneCollapsed;
+  try {
+    localStorage.setItem("youchat.ui.toolCollapsed", state.toolPaneCollapsed ? "true" : "false");
+  } catch {}
+  applyToolPaneCollapsed();
+  toast(state.toolPaneCollapsed ? "已收起右侧栏（专注模式），按 Ctrl+\\ 恢复。" : "已恢复右侧工具栏。");
+}
+
+function initPaneSplitters() {
+  const layout = document.querySelector(".client-layout");
+  if (!layout) return;
+  try {
+    const savedLeft = Number(localStorage.getItem("youchat.ui.leftPaneWidth") || 0);
+    const savedRight = Number(localStorage.getItem("youchat.ui.rightPaneWidth") || 0);
+    if (savedLeft >= 240 && savedLeft <= 360) layout.style.setProperty("--left-pane-width", `${savedLeft}px`);
+    if (savedRight >= 330 && savedRight <= 520) layout.style.setProperty("--right-pane-width", `${savedRight}px`);
+  } catch {}
+
+  document.querySelectorAll("[data-split-handle]").forEach((handle) => {
+    handle.addEventListener("pointerdown", (event) => {
+      if (window.innerWidth <= 1120) return;
+      const side = handle.dataset.splitHandle;
+      if (side !== "left" && side !== "right") return;
+      if (side === "right" && state.toolPaneCollapsed) return;
+      event.preventDefault();
+      const targetPane = side === "left"
+        ? layout.querySelector(".conversation-pane")
+        : layout.querySelector(".tool-pane");
+      if (!targetPane) return;
+      const startX = event.clientX;
+      const startWidth = targetPane.getBoundingClientRect().width;
+      const minW = side === "left" ? 240 : 330;
+      const maxW = side === "left" ? 360 : 520;
+      let latestWidth = Math.round(startWidth);
+      document.body.dataset.resizing = "1";
+      handle.classList.add("is-dragging");
+
+      const onMove = (moveEvent) => {
+        const dx = moveEvent.clientX - startX;
+        const nextWidth = Math.round(Math.min(maxW, Math.max(minW, side === "left" ? startWidth + dx : startWidth - dx)));
+        latestWidth = nextWidth;
+        layout.style.setProperty(side === "left" ? "--left-pane-width" : "--right-pane-width", `${nextWidth}px`);
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        delete document.body.dataset.resizing;
+        handle.classList.remove("is-dragging");
+        try {
+          localStorage.setItem(side === "left" ? "youchat.ui.leftPaneWidth" : "youchat.ui.rightPaneWidth", String(latestWidth));
+        } catch {}
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+  });
+}
+
+function closeSlashMenu() {
+  if (!state.slashMenu?.open && el.slashMenuPopover?.classList.contains("is-hidden")) return;
+  state.slashMenu = { open: false, query: "", items: [], activeIndex: 0 };
+  if (el.slashMenuPopover) {
+    el.slashMenuPopover.classList.add("is-hidden");
+    el.slashMenuPopover.innerHTML = "";
+  }
+}
+
+function renderSlashMenu() {
+  if (!el.slashMenuPopover) return;
+  const { open, query, items, activeIndex } = state.slashMenu || {};
+  if (!open) {
+    el.slashMenuPopover.classList.add("is-hidden");
+    el.slashMenuPopover.innerHTML = "";
+    return;
+  }
+  el.slashMenuPopover.classList.remove("is-hidden");
+  if (!items || !items.length) {
+    el.slashMenuPopover.innerHTML = `
+      <div class="slash-menu-head">
+        <span>快捷话术 / 检索${query ? ` “${escapeHtml(query)}”` : ""}</span>
+        <small>Esc 关闭</small>
+      </div>
+      <p class="slash-menu-empty">${state.faqLoading ? "正在加载快捷话术..." : "暂无匹配话术，继续输入关键词筛选"}</p>
+    `;
+    return;
+  }
+  el.slashMenuPopover.innerHTML = `
+    <div class="slash-menu-head">
+      <span>快捷话术补全${query ? ` · ${escapeHtml(query)}` : ""}</span>
+      <small>↑↓ 选择 · Enter / Tab 插入</small>
+    </div>
+    <div class="slash-menu-items">
+      ${items.map((item, idx) => `
+        <button type="button" role="option" aria-selected="${idx === activeIndex ? "true" : "false"}" class="slash-menu-item ${idx === activeIndex ? "is-active" : ""}" data-slash-index="${idx}">
+          <span class="slash-badge is-${escapeAttr(item.kind)}">${escapeHtml(item.badge)}</span>
+          <div class="slash-item-copy">
+            <strong>${escapeHtml(item.title)}</strong>
+            <span>${escapeHtml(item.preview)}</span>
+          </div>
+        </button>
+      `).join("")}
+    </div>
+  `;
+}
+
+function syncSlashMenuFromComposer() {
+  if (!el.replyText || !el.slashMenuPopover) return;
+  const raw = String(getReplyTextContent() || "");
+  const match = raw.match(/^\/([^\n]{0,30})$/);
+  if (!match) {
+    closeSlashMenu();
+    return;
+  }
+  const query = match[1] || "";
+  if (!state.faqs.length && !state.faqLoading && state.token) {
+    loadFaq().then(() => {
+      if (state.slashMenu?.open) syncSlashMenuFromComposer();
+    }).catch(() => {});
+  }
+  const items = window.YouChatWorkbenchUx?.searchSlashItems?.({
+    query,
+    faqs: state.faqs,
+    replySkills: state.replySkills,
+    limit: 8
+  }) || [];
+  state.slashMenu = { open: true, query, items, activeIndex: 0 };
+  renderSlashMenu();
+}
+
+function applySlashMenuSelection(index = 0) {
+  const items = state.slashMenu?.items || [];
+  const item = items[index];
+  if (!item || !item.content) return;
+  setReplyTextContent(escapeHtml(item.content).replace(/\r?\n/g, "<br>"));
+  closeSlashMenu();
+  updateComposerStatus();
+  el.replyText?.focus();
+  try {
+    const selection = window.getSelection();
+    if (selection && el.replyText) {
+      const range = document.createRange();
+      range.selectNodeContents(el.replyText);
+      range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  } catch {}
+}
+
+function handleSlashMenuClick(event) {
+  const btn = event.target.closest("[data-slash-index]");
+  if (!btn) return;
+  event.preventDefault();
+  applySlashMenuSelection(Number(btn.dataset.slashIndex || 0));
+}
+
+function getCommandPaletteCommands() {
+  return [
+    { id: "cmd-abnormal-orders", title: "定位客户异常 / 维权订单", subtitle: "自动跨平台排查阻碍提现与 status=0/3 订单", keywords: "订单 维权 退款 提现 异常 ycd", badge: "订单", shortcut: "Alt O", action: "abnormal-orders" },
+    { id: "cmd-ai-suggest", title: "触发 AI 副驾生成回复", subtitle: "结合客户档案、订单与话术库推荐 3 组候选", keywords: "ai 推荐 副驾 回复", badge: "AI", shortcut: "Alt R", action: "ai-suggest" },
+    { id: "cmd-toggle-tools", title: state.toolPaneCollapsed ? "展开右侧工具栏" : "收起右侧工具栏（专注模式）", subtitle: "扩大聊天视野，双击或按快捷键还原", keywords: "专注 收起 展开 侧边栏", badge: "视图", shortcut: "Ctrl \\", action: "toggle-tool-pane" },
+    { id: "cmd-toggle-theme", title: "切换 极光浅色 / 星夜暗黑 主题", subtitle: "切换工作台护眼配色主题", keywords: "主题 深色 暗黑 浅色 theme", badge: "外观", action: "toggle-theme" },
+    { id: "cmd-bridge-token", title: "配置 3.52youzai.com 运营商 Token", subtitle: "接入运营商淘宝未入账与维权明细联查", keywords: "3.52 运营商 token 桥接", badge: "集成", action: "operator-bridge" },
+    { id: "cmd-global-search", title: "全局搜索聊天记录", subtitle: "检索历史对话消息内容", keywords: "搜索 聊天 全局", badge: "检索", action: "global-search" },
+    { id: "cmd-skill-center", title: "打开话术知识库中心", subtitle: "管理话术条目、匹配触发词与审核学习样本", keywords: "话术 知识库 审核", badge: "话术", action: "skill-center" },
+    { id: "cmd-campaign-toggle", title: "切换大促巡检全局开关", subtitle: "开启或关闭后台大促自动巡检", keywords: "大促 巡检 开关", badge: "巡检", action: "toggle-campaign" },
+    { id: "cmd-tab-user", title: "切换到：客户档案详情", subtitle: "查看会员等级、余额、积分与标签", keywords: "客户 用户 vip 资料", badge: "面板", action: "tool-tab", payload: "user" },
+    { id: "cmd-tab-quick", title: "切换到：快捷回复面板", subtitle: "浏览常用官方快捷回复", keywords: "快捷 回复 faq", badge: "面板", action: "tool-tab", payload: "quick" },
+    { id: "cmd-tab-skill", title: "切换到：话术库面板", subtitle: "查看当前会话命中话术与完整话术列表", keywords: "话术 匹配", badge: "面板", action: "tool-tab", payload: "skill" },
+    { id: "cmd-tab-detail", title: "切换到：账户资金明细", subtitle: "查看余额积分变动流水", keywords: "明细 流水 提现", badge: "面板", action: "tool-tab", payload: "detail" },
+    { id: "cmd-tab-history", title: "切换到：完整聊天记录", subtitle: "按时间分页查看全部历史记录", keywords: "记录 历史", badge: "面板", action: "tool-tab", payload: "history" }
+  ];
+}
+
+function openCommandPalette(initialQuery = "") {
+  if (!el.commandPaletteOverlay || !el.commandPaletteInput) return;
+  closeSlashMenu();
+  closeContextMenu();
+  closeEmojiPopover();
+  closeClientSettingsMenu();
+  state.commandPalette = { open: true, query: String(initialQuery || ""), items: [], activeIndex: 0 };
+  el.commandPaletteOverlay.classList.remove("is-hidden");
+  el.commandPaletteInput.value = state.commandPalette.query;
+  renderCommandPalette();
+  requestAnimationFrame(() => {
+    el.commandPaletteInput?.focus();
+    el.commandPaletteInput?.select();
+  });
+}
+
+function closeCommandPalette() {
+  if (!el.commandPaletteOverlay) return;
+  state.commandPalette = { open: false, query: "", items: [], activeIndex: 0 };
+  el.commandPaletteOverlay.classList.add("is-hidden");
+}
+
+function renderCommandPalette() {
+  if (!el.commandPaletteList) return;
+  const query = state.commandPalette?.query || "";
+  const items = window.YouChatWorkbenchUx?.searchCommandPalette?.({
+    query,
+    contacts: state.contacts,
+    faqs: state.faqs,
+    replySkills: state.replySkills,
+    commands: getCommandPaletteCommands(),
+    limit: 18
+  }) || [];
+  state.commandPalette.items = items;
+  if (state.commandPalette.activeIndex >= items.length) {
+    state.commandPalette.activeIndex = 0;
+  }
+
+  if (!items.length) {
+    el.commandPaletteList.innerHTML = '<p class="command-palette-empty">未找到匹配的指令、客户或话术，请更换关键词。</p>';
+    return;
+  }
+
+  let currentGroup = "";
+  const activeIdx = state.commandPalette.activeIndex || 0;
+  const html = [];
+  items.forEach((item, idx) => {
+    if (item.group && item.group !== currentGroup) {
+      currentGroup = item.group;
+      html.push(`<div class="command-palette-group">${escapeHtml(currentGroup)}</div>`);
+    }
+    html.push(`
+      <button type="button" role="option" aria-selected="${idx === activeIdx ? "true" : "false"}" class="command-palette-item ${idx === activeIdx ? "is-active" : ""}" data-palette-index="${idx}">
+        <span class="command-palette-badge">${escapeHtml(item.badge || "")}</span>
+        <div class="command-palette-copy">
+          <strong>${escapeHtml(item.title || "")}</strong>
+          ${item.subtitle ? `<span>${escapeHtml(item.subtitle)}</span>` : ""}
+        </div>
+        ${item.shortcut ? `<kbd>${escapeHtml(item.shortcut)}</kbd>` : ""}
+      </button>
+    `);
+  });
+  el.commandPaletteList.innerHTML = html.join("");
+  const activeEl = el.commandPaletteList.querySelector(".command-palette-item.is-active");
+  activeEl?.scrollIntoView({ block: "nearest" });
+}
+
+function handleCommandPaletteInput() {
+  state.commandPalette.query = el.commandPaletteInput?.value || "";
+  state.commandPalette.activeIndex = 0;
+  renderCommandPalette();
+}
+
+function handleCommandPaletteKeydown(event) {
+  const items = state.commandPalette?.items || [];
+  if (event.key === "ArrowDown" && items.length) {
+    event.preventDefault();
+    state.commandPalette.activeIndex = (state.commandPalette.activeIndex + 1) % items.length;
+    renderCommandPalette();
+    return;
+  }
+  if (event.key === "ArrowUp" && items.length) {
+    event.preventDefault();
+    state.commandPalette.activeIndex = (state.commandPalette.activeIndex - 1 + items.length) % items.length;
+    renderCommandPalette();
+    return;
+  }
+  if (event.key === "Enter" && items.length) {
+    event.preventDefault();
+    runCommandPaletteItem(items[state.commandPalette.activeIndex || 0]);
+    return;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeCommandPalette();
+  }
+}
+
+function handleCommandPaletteClick(event) {
+  const btn = event.target.closest("[data-palette-index]");
+  if (!btn) return;
+  const item = state.commandPalette?.items?.[Number(btn.dataset.paletteIndex || 0)];
+  if (item) runCommandPaletteItem(item);
+}
+
+function runCommandPaletteItem(item) {
+  if (!item) return;
+  closeCommandPalette();
+  if (item.action === "abnormal-orders") {
+    openAbnormalOrdersView();
+  } else if (item.action === "ai-suggest") {
+    generateAiWithRelay();
+  } else if (item.action === "toggle-tool-pane") {
+    toggleToolPaneCollapsed();
+  } else if (item.action === "toggle-theme") {
+    toggleThemePreference();
+  } else if (item.action === "operator-bridge") {
+    showOperatorBridgeModal();
+  } else if (item.action === "global-search") {
+    showGlobalSearchModal();
+  } else if (item.action === "skill-center") {
+    document.querySelector('[data-client-menu="skill-training"]')?.click();
+  } else if (item.action === "toggle-campaign") {
+    document.querySelector('[data-client-menu="toggle-campaign-global"]')?.click();
+  } else if (item.action === "tool-tab" && item.payload) {
+    setToolTab(item.payload);
+  } else if (item.action === "select-contact" && item.contactId) {
+    selectContactById(item.contactId);
+  } else if (item.action === "insert-reply" && item.content) {
+    setReplyTextContent(escapeHtml(item.content).replace(/\r?\n/g, "<br>"));
+    updateComposerStatus();
+    el.replyText?.focus();
   }
 }

@@ -6,9 +6,13 @@
   "scripts": {
     "test:operations": "node --test tests/operations.test.js",
     "test:contacts": "node --test tests/contact-list.test.js",
+    "test:refactor": "node --test tests/refactor.test.js",
+    "test:alimama": "node --test tests/alimama-bridge.test.js",
     "fnos:audit": "python scripts/audit-fnos-logs.py",
     "dev": "node server.js",
-    "check": "node --check server.js && node --check public/app.js && node --check public/skill-training.js",
+    "desktop": "node scripts/launch-desktop.js",
+    "alimama:helper": "node scripts/launch-alimama-helper.js",
+    "check": "node --check server.js && node --check lib/oss-uploader.js && node --check lib/session-hub.js && node --check lib/knowledge-matcher.js && node --check lib/campaign-manager.js && node --check lib/operator-bridge.js && node --check lib/alimama-protocol.js && node --check lib/alimama-bridge.js && node --check lib/cert-card-node-renderer.js && node --check lib/taobao-bind-guard.js && node --check public/js/desktop-bridge.js && node --check public/js/focus-navigator.js && node --check public/js/knowledge-engine.js && node --check public/js/ai-copilot.js && node --check public/js/campaign-ui.js && node --check public/js/order-anomaly.js && node --check public/js/order-matcher.js && node --check public/js/workbench-ux.js && node --check public/js/alimama-cert-card.js && node --check public/js/alimama-helper.js && node --check public/app.js && node --check public/skill-training.js && node --check desktop/main.js && node --check desktop/preload.js && node --check desktop/capture-preload.js && node --check scripts/launch-desktop.js && node --check alimama-helper/lib/alimama-protocol.js && node --check alimama-helper/lib/alimama-cert-card.js && node --check alimama-helper/main.js && node --check alimama-helper/preload.js && node --check alimama-helper/account-preload.js && node --check alimama-helper/renderer.js && node --check scripts/launch-alimama-helper.js",
     "patch:export": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/export-devkit-patch.ps1",
     "client:audit": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/audit-client-update.ps1",
     "client:audit:compare": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/compare-client-audits.ps1",
@@ -20,6 +24,7 @@
     "fnos:deploy:promptworks": "python scripts/deploy-fnos-promptworks.py"
   },
   "dependencies": {
-    "@microsoft/signalr": "^10.0.0"
+    "@microsoft/signalr": "^10.0.0",
+    "@napi-rs/canvas": "^1.2.1"
   }
 }

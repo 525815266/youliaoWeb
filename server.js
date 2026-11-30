@@ -10,6 +10,16 @@ const signalR = require("@microsoft/signalr");
 const { appendCapture, summarizePollResponse } = require("./capture-log");
 const signalRPolicy = require("./public/signalr-policy");
 const { createContactPager } = require("./contact-list");
+const { createSessionHub } = require("./lib/session-hub");
+const { createFocusWatermarkStore } = require("./lib/focus-watermarks");
+const { cleanupSkillsCollection } = require("./lib/knowledge-matcher");
+const campaignManager = require("./lib/campaign-manager");
+const { createOperatorBridge } = require("./lib/operator-bridge");
+const { createAlimamaBridge } = require("./lib/alimama-bridge");
+const { renderCertCardInNode } = require("./lib/cert-card-node-renderer");
+const { createTaobaoBindGuard } = require("./lib/taobao-bind-guard");
+const { uploadOssWithFailover } = require("./lib/oss-uploader");
+const sessionHub = createSessionHub();
 const contactPager = createContactPager({
   fetchPage: async (params, { base, authorization }) => {
     const response = await fetchWithTimeout(`${base}/Contact/GetContactList`, {
@@ -25,7 +35,7 @@ const contactPager = createContactPager({
 const PORT = Number(process.env.PORT || 5177);
 const DEFAULT_API_BASE = process.env.YOUCHAT_API_BASE || "http://192.168.9.83:18080/api";
 const BROWSER_API_BASE = String(process.env.YOUCHAT_BROWSER_API_BASE || "").trim();
-const FNOS_MYSQL_CONNECTION_STRING = ensureMySQLConnectionStringOptions(process.env.YOUCHAT_MYSQL_CONNECTION_STRING || "Server=mysql;Port=3306;Database=1556504756803862529;User ID=yz;Password=w5B22RLPpprsrxdt;CharSet=utf8mb4;SslMode=None;AllowPublicKeyRetrieval=True;Allow User Variables=true;");
+const FNOS_MYSQL_CONNECTION_STRING = ensureMySQLConnectionStringOptions(process.env.YOUCHAT_MYSQL_CONNECTION_STRING || "");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const CLIENT_WWWROOT = process.env.YOUCHAT_DESKTOP_WWWROOT || "C:\\Program Files\\youchat-desktop\\wwwroot";
 const BUNDLED_BRAFT_ICONS_FILE = path.join(PUBLIC_DIR, "native-icons", "braft-icons.woff");
@@ -35,8 +45,142 @@ const LOG_DIR = path.join(__dirname, "logs");
 const DATA_DIR = path.join(__dirname, "data");
 const CONFIG_DIR = path.join(__dirname, "config");
 const AI_PROVIDERS_FILE = path.join(CONFIG_DIR, "ai-providers.json");
+const operatorBridge = createOperatorBridge({
+  configFile: path.join(CONFIG_DIR, "operator-bridge.json"),
+  fetchImpl: (url, opts) => fetchWithTimeout(url, opts, 25000, "3.52youzai operator API")
+});
+const pendingBrowserRenderTasks = new Map();
+let latestYouChatAuthorization = "";
+let taobaoBindGuardTimer = null;
+
+function dispatchBrowserCertRender(payload = {}, timeoutMs = 15000) {
+  const renderTaskId = `br-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingBrowserRenderTasks.delete(renderTaskId);
+      reject(new Error("在线网页渲染超时，请确保 Windows 查单助手或悠聊工作台处于打开状态"));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    pendingBrowserRenderTasks.set(renderTaskId, { resolve, reject, timer });
+    sessionHub.broadcastAll("alimama_render_cert_request", { renderTaskId, payload });
+  });
+}
+
+function resolveBrowserCertRender(body = {}) {
+  const renderTaskId = String(body.renderTaskId || "").trim();
+  const entry = pendingBrowserRenderTasks.get(renderTaskId);
+  if (!entry) return false;
+  pendingBrowserRenderTasks.delete(renderTaskId);
+  clearTimeout(entry.timer);
+  if (body.ok !== false && body.dataUrl) {
+    entry.resolve({
+      success: true,
+      dataUrl: body.dataUrl,
+      mimeType: body.mimeType || "image/jpeg",
+      model: body.model || null
+    });
+  } else {
+    entry.reject(new Error(String(body.error || "网页端渲染核验图失败")));
+  }
+  return true;
+}
+
+const alimamaBridge = createAlimamaBridge({
+  configFile: path.join(CONFIG_DIR, "alimama-bridge.json"),
+  fetchImpl: (url, opts) => fetchWithTimeout(url, opts, 55000, "Alimama bridge API"),
+  serverCertRenderer: (payload) => renderCertCardInNode(payload),
+  fallbackCertRenderer: (payload) => dispatchBrowserCertRender(payload),
+  onStatusChange: (status) => {
+    sessionHub.broadcastAll("alimama_status", status);
+  }
+});
+
+async function postYouChatGuardApi(pathname, payload = {}, apiBase = DEFAULT_API_BASE) {
+  const base = String(apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+  const target = new URL(`${base}${pathname.startsWith("/") ? pathname : `/${pathname}`}`);
+  const form = new FormData();
+  Object.entries(payload || {}).forEach(([key, value]) => appendFormValue(form, key, value));
+  const headers = latestYouChatAuthorization ? { Authorization: latestYouChatAuthorization } : {};
+  const upstream = await fetchWithTimeout(target, {
+    method: "POST",
+    headers,
+    body: form
+  }, Math.min(API_PROXY_TIMEOUT_MS, 30000), `YouChat guard ${pathname}`);
+  const text = await upstream.text();
+  let parsed;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { success: false, message: text };
+  }
+  if (!upstream.ok || parsed?.success === false) {
+    throw new Error(parsed?.message || `HTTP ${upstream.status}`);
+  }
+  return parsed;
+}
+
+const taobaoBindGuard = createTaobaoBindGuard({
+  configFile: path.join(DATA_DIR, "taobao-bind-guard.json"),
+  alimamaBridge,
+  listRecentContacts: async (size = 25) => {
+    const payload = await postYouChatGuardApi("/Contact/GetContactList", {
+      pageIndex: 1,
+      pageSize: size,
+      isGuestbook: false,
+      isHistory: false
+    });
+    return getPayloadRecords(payload);
+  },
+  fetchContactMessages: async (contactId) => {
+    const payload = await postYouChatGuardApi("/ChatContent/GetList", {
+      contactId,
+      current: 1,
+      size: 40,
+      onlyRepointMsg: false
+    });
+    return getPayloadRecords(payload);
+  },
+  fetchYouChatOrders: async ({ contactId, userName, orderType = 0, keyword = "" }) => {
+    const payload = await postYouChatGuardApi("/Order/GetPageList", {
+      userName: userName || "",
+      contactId: contactId || "",
+      orderType,
+      orderDeviceType: 0,
+      current: 1,
+      size: keyword ? 10 : 25,
+      keyword: keyword || ""
+    });
+    return getPayloadRecords(payload);
+  },
+  uploadChatImage: (contactId, fileName, contentType, buffer) => (
+    uploadBufferToYouChatOss(contactId, fileName, contentType, buffer)
+  ),
+  sendChatMessage: async ({ contactId, accountId, content, contentType }) => {
+    const resolvedAccountId = await resolveGuardAccountId(contactId, accountId);
+    return postYouChatGuardApi("/ChatContent/SendMsg", {
+      contactId,
+      accountId: resolvedAccountId,
+      content,
+      contentType
+    });
+  },
+  onEvent: (ev) => {
+    sessionHub.broadcastAll("alimama_guard_event", ev);
+  }
+});
+
+function scheduleTaobaoBindGuardScan(reason = "signalr") {
+  if (taobaoBindGuardTimer) clearTimeout(taobaoBindGuardTimer);
+  taobaoBindGuardTimer = setTimeout(() => {
+    taobaoBindGuardTimer = null;
+    taobaoBindGuard.scanRecentContacts(reason).catch(() => {});
+  }, 1500);
+  if (typeof taobaoBindGuardTimer.unref === "function") taobaoBindGuardTimer.unref();
+}
 const REPLY_SKILLS_FILE = path.join(DATA_DIR, "reply-skills.json");
 const CAMPAIGN_SKILL_FILE = path.join(DATA_DIR, "campaign-commission-scan.json");
+const FOCUS_WATERMARKS_FILE = path.join(DATA_DIR, "focus-watermarks.json");
+const focusWatermarkStore = createFocusWatermarkStore({ filePath: FOCUS_WATERMARKS_FILE });
 const CAMPAIGN_GUIDE_FILE = path.join(PUBLIC_DIR, "assets", "campaign-influencer-floor-guide.png");
 const CAMPAIGN_GUIDE_UPLOAD_FILE = path.join(PUBLIC_DIR, "assets", "campaign-influencer-floor-guide-upload.jpg");
 const API_CAPTURE_FILE = path.join(LOG_DIR, "api-capture.ndjson");
@@ -115,8 +259,26 @@ const campaignScannerRuntime = {
   running: false,
   lastStartedAt: "",
   lastCompletedAt: "",
-  lastError: ""
+  lastError: "",
+  progress: {
+    running: false,
+    stage: "",
+    percent: 0,
+    scannedContacts: 0,
+    totalContacts: 0,
+    candidatesFound: 0,
+    reviewedCount: 0,
+    totalToReview: 0
+  }
 };
+
+function emitCampaignProgress(patch = {}) {
+  campaignScannerRuntime.progress = {
+    ...campaignScannerRuntime.progress,
+    ...patch
+  };
+  sessionHub.broadcastAll("campaign_progress", campaignScannerRuntime.progress);
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -128,29 +290,45 @@ const mimeTypes = {
   ".jpeg": "image/jpeg",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
+  ".wav": "audio/wav",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf"
 };
 
+let aiProvidersCache = { mtimeMs: -1, loadedAt: 0, data: {} };
+
 function readAiProvidersConfig() {
   try {
+    const stat = fs.statSync(AI_PROVIDERS_FILE);
+    if (aiProvidersCache.mtimeMs === stat.mtimeMs && aiProvidersCache.loadedAt > 0) {
+      return aiProvidersCache.data;
+    }
     const raw = fs.readFileSync(AI_PROVIDERS_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    const data = parsed && typeof parsed === "object" ? parsed : {};
+    aiProvidersCache = { mtimeMs: stat.mtimeMs, loadedAt: Date.now(), data };
+    return data;
   } catch {
-    return {};
+    return aiProvidersCache.data || {};
   }
 }
 
-const AI_PROVIDER_CONFIG = readAiProvidersConfig();
-const DEFAULT_AI_PROVIDER = String(AI_PROVIDER_CONFIG.defaultProvider || "sub2").trim() || "sub2";
-const AI_PROVIDER_PRESETS = AI_PROVIDER_CONFIG.providers && typeof AI_PROVIDER_CONFIG.providers === "object"
-  ? AI_PROVIDER_CONFIG.providers
-  : {};
-const DEFAULT_AI_PROVIDER_CONFIG = AI_PROVIDER_PRESETS[DEFAULT_AI_PROVIDER] || {};
-const DEFAULT_AI_BASE = process.env.YOUCHAT_AI_BASE || DEFAULT_AI_PROVIDER_CONFIG.baseUrl || "https://sub2.sn55.cn/";
-const DEFAULT_AI_MODEL = process.env.YOUCHAT_AI_MODEL || DEFAULT_AI_PROVIDER_CONFIG.model || "gpt-5.4-mini";
+function getAiProvidersState() {
+  const cfg = readAiProvidersConfig();
+  const defaultProvider = String(cfg.defaultProvider || "sub2").trim() || "sub2";
+  const presets = cfg.providers && typeof cfg.providers === "object" ? cfg.providers : {};
+  const defaultPreset = presets[defaultProvider] || {};
+  return {
+    defaultProvider,
+    presets,
+    defaultBase: process.env.YOUCHAT_AI_BASE || defaultPreset.baseUrl || "https://sub2.sn55.cn/",
+    defaultModel: process.env.YOUCHAT_AI_MODEL || defaultPreset.model || "gpt-5.4-mini"
+  };
+}
+
+const DEFAULT_AI_MODEL = getAiProvidersState().defaultModel;
+const DEFAULT_AI_BASE = getAiProvidersState().defaultBase;
 
 function sendJson(res, status, payload) {
   res.writeHead(status, {
@@ -520,20 +698,7 @@ function defaultCampaignSkillState() {
   return {
     version: 1,
     updatedAt: new Date().toISOString(),
-    settings: {
-      enabled: true,
-      autoSend: false,
-      providerId: "sub2",
-      model: "gpt-6-luna",
-      recentDays: 7,
-      contactPageSize: 50,
-      maxContactPages: 6,
-      maxCandidateContacts: 24,
-      maxAiReviewsPerRun: 12,
-      maxAutoSendsPerRun: 1,
-      pendingConfidence: 0.68,
-      autoSendConfidence: 0.92
-    },
+    settings: campaignManager.defaultCampaignSettings(),
     guideImageUrl: "",
     findings: [],
     stats: {
@@ -556,21 +721,7 @@ function clampNumber(value, minimum, maximum, fallback) {
 }
 
 function normalizeCampaignSettings(settings = {}) {
-  const defaults = defaultCampaignSkillState().settings;
-  return {
-    enabled: normalizeBoolean(settings.enabled, defaults.enabled),
-    autoSend: normalizeBoolean(settings.autoSend, defaults.autoSend),
-    providerId: String(settings.providerId || defaults.providerId).trim() || defaults.providerId,
-    model: String(settings.model || defaults.model).trim() || defaults.model,
-    recentDays: clampNumber(settings.recentDays, 1, 30, defaults.recentDays),
-    contactPageSize: Math.round(clampNumber(settings.contactPageSize, 10, 100, defaults.contactPageSize)),
-    maxContactPages: Math.round(clampNumber(settings.maxContactPages, 1, 30, defaults.maxContactPages)),
-    maxCandidateContacts: Math.round(clampNumber(settings.maxCandidateContacts, 1, 100, defaults.maxCandidateContacts)),
-    maxAiReviewsPerRun: Math.round(clampNumber(settings.maxAiReviewsPerRun, 1, 50, defaults.maxAiReviewsPerRun)),
-    maxAutoSendsPerRun: Math.round(clampNumber(settings.maxAutoSendsPerRun, 0, 5, defaults.maxAutoSendsPerRun)),
-    pendingConfidence: clampNumber(settings.pendingConfidence, 0.5, 0.95, defaults.pendingConfidence),
-    autoSendConfidence: clampNumber(settings.autoSendConfidence, 0.75, 0.99, defaults.autoSendConfidence)
-  };
+  return campaignManager.normalizeCampaignSettings(settings);
 }
 
 function normalizeCampaignFinding(finding = {}) {
@@ -689,56 +840,7 @@ function isCampaignManualOutgoing(message) {
 }
 
 function parseCampaignChatEvidence(messages = [], order = {}) {
-  const sorted = [...messages].sort((a, b) => getSampleMessageTime(a) - getSampleMessageTime(b));
-  const orderTime = getCampaignOrderTime(order);
-  const expected = [];
-  const notices = [];
-  const questions = [];
-  const explanations = [];
-  for (const message of sorted) {
-    const text = getCampaignMessageText(message);
-    if (!text) continue;
-    const time = getSampleMessageTime(message);
-    for (const match of text.matchAll(/(?:原|原价)\s*[:：]\s*(\d+(?:\.\d+)?)[\s\S]{0,28}?(?:补|圤|反|返)\s*[:：]\s*(\d+(?:\.\d+)?)/g)) {
-      expected.push({ amount: Number(match[1]), rebate: Number(match[2]), text, time });
-    }
-    for (const match of text.matchAll(/(?:付|符|驸)\s*[:：]\s*(\d+(?:\.\d+)?)[\s\S]{0,36}?若\s*(\d+(?:\.\d+)?)\s*成交[\s\S]{0,28}?(?:补|圤|反|返)\s*[:：]\s*(\d+(?:\.\d+)?)/g)) {
-      notices.push({ deposit: Number(match[1]), amount: Number(match[2]), rebate: Number(match[3]), text, time });
-    }
-    if (/(为什么|怎么|咋|相差|差好多|不一样|只有|这么少|没正常|没反|没返).{0,28}(返|反|圤|回馈|订单|佣金)|(?:返|反|圤|回馈).{0,28}(为什么|怎么|相差|少)/i.test(text)) {
-      questions.push({ text, time });
-    }
-    if (isCampaignManualOutgoing(message) && /(达人|直播间|橱窗|主播)/.test(text) && /(保底|0\.1|导致|最后点|不能正常|只有)/.test(text)) {
-      explanations.push({ text, time });
-    }
-  }
-  const nearest = (items) => items.slice().sort((a, b) => {
-    if (!orderTime) return b.time - a.time;
-    return Math.abs(a.time - orderTime) - Math.abs(b.time - orderTime);
-  })[0] || null;
-  const noticeMatch = nearest(notices);
-  const expectedPool = noticeMatch?.amount
-    ? expected.filter((item) => Math.abs(item.amount - noticeMatch.amount) <= Math.max(1, noticeMatch.amount * 0.02))
-    : expected;
-  const expectedMatch = nearest(expectedPool);
-  const latestQuestion = questions[questions.length - 1] || null;
-  const explainedAfterOrder = explanations.find((item) => !orderTime || item.time >= orderTime) || null;
-  return {
-    expectedAmount: Number(noticeMatch?.amount || expectedMatch?.amount || 0),
-    expectedRebate: Number(expectedMatch?.rebate || 0),
-    depositAmount: Number(noticeMatch?.deposit || order?.payment || 0),
-    noticeRebate: Number(noticeMatch?.rebate || order?.reUserBal || 0),
-    queryText: expectedMatch?.text || "",
-    noticeText: noticeMatch?.text || "",
-    questionText: latestQuestion?.text || "",
-    alreadyExplained: Boolean(explainedAfterOrder),
-    explanationText: explainedAfterOrder?.text || "",
-    recentMessages: sorted.slice(-36).map((message) => ({
-      source: getCampaignMessageSource(message),
-      time: getSampleMessageTime(message),
-      text: getCampaignMessageText(message).slice(0, 500)
-    }))
-  };
+  return campaignManager.correlateCampaignEvidence(messages, order);
 }
 
 function buildCampaignCandidate(contact, order, messages, settings) {
@@ -948,13 +1050,13 @@ async function reviewCampaignCandidateWithAi(candidate, settings) {
     alreadyExplained: candidate.evidence.alreadyExplained,
     conversation
   });
-  const response = await fetchWithTimeout(target, {
-    method: "POST",
-    headers: {
+  const { upstream, text, fallbackModel } = await postUpstreamAiWithFallback({
+    targetUrl,
+    requestHeaders: {
       "Content-Type": "application/json",
       ...getAiAuthHeaders(provider.apiKey, provider.authType, target.toString())
     },
-    body: JSON.stringify({
+    payload: {
       model: settings.model,
       temperature: 0.1,
       max_tokens: 700,
@@ -962,12 +1064,19 @@ async function reviewCampaignCandidateWithAi(candidate, settings) {
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
       ]
-    })
-  }, AI_PROXY_TIMEOUT_MS, `Campaign AI review ${candidate.orderNo}`);
-  const text = await response.text();
-  if (!response.ok) throw new Error(`AI HTTP ${response.status}: ${trimCaptureText(text, 300)}`);
+    },
+    providerId: settings.providerId,
+    baseUrl: provider.baseUrl,
+    timeoutMs: AI_PROXY_TIMEOUT_MS,
+    autoFallback: true,
+    label: `Campaign AI review ${candidate.orderNo}`
+  });
+  if (!upstream.ok) throw new Error(`AI HTTP ${upstream.status}: ${trimCaptureText(text, 300)}`);
   const payload = parseMaybeJson(text);
-  const content = payload?.choices?.[0]?.message?.content || payload?.choices?.[0]?.delta?.content || payload?.content || "";
+  const rawChoiceContent = payload?.choices?.[0]?.message?.content ?? payload?.choices?.[0]?.delta?.content ?? payload?.content ?? "";
+  const content = Array.isArray(rawChoiceContent)
+    ? rawChoiceContent.map((b) => (typeof b === "string" ? b : b?.text || b?.content || "")).filter(Boolean).join("\n")
+    : rawChoiceContent;
   const review = extractCampaignReviewJson(content);
   return {
     shouldNotify: Boolean(review.shouldNotify),
@@ -975,7 +1084,7 @@ async function reviewCampaignCandidateWithAi(candidate, settings) {
     reason: String(review.reason || "AI 未给出原因").slice(0, 600),
     customerMessage: String(review.customerMessage || "").slice(0, 1200),
     riskFlags: (Array.isArray(review.riskFlags) ? review.riskFlags : []).map(String).slice(0, 8),
-    model: settings.model,
+    model: fallbackModel || settings.model,
     providerId: settings.providerId
   };
 }
@@ -1030,6 +1139,108 @@ function buildCampaignFinding(candidate, review, existing = null) {
   });
 }
 
+let cachedGuardDefaultAccount = { id: "", fetchedAt: 0 };
+
+async function getDefaultGuardAccountId(apiBase = DEFAULT_API_BASE) {
+  const now = Date.now();
+  if (cachedGuardDefaultAccount.id && now - cachedGuardDefaultAccount.fetchedAt < 5 * 60 * 1000) {
+    return cachedGuardDefaultAccount.id;
+  }
+  try {
+    const base = String(apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+    const headers = latestYouChatAuthorization ? { Authorization: latestYouChatAuthorization } : {};
+    const res = await fetchWithTimeout(`${base}/Senstive/GetAccountList`, { method: "GET", headers }, 8000, "GetAccountList");
+    if (res.ok) {
+      const json = parseMaybeJson(await res.text());
+      const rows = getPayloadRecords(json);
+      const active = rows.find((r) => !r?.isDelete && Number(r?.id) > 0) || rows.find((r) => Number(r?.id) > 0);
+      if (active) {
+        cachedGuardDefaultAccount = { id: String(active.id), fetchedAt: now };
+        return cachedGuardDefaultAccount.id;
+      }
+    }
+  } catch {
+    // Keep previous cached value if transient network error occurs.
+  }
+  return cachedGuardDefaultAccount.id || "";
+}
+
+async function resolveGuardAccountId(contactId, hintAccountId = "", apiBase = DEFAULT_API_BASE) {
+  const hintNum = Number(hintAccountId);
+  if (Number.isFinite(hintNum) && hintNum > 0) {
+    return String(Math.trunc(hintNum));
+  }
+  try {
+    const listPayload = await postYouChatGuardApi("/Contact/GetContactList", {
+      pageIndex: 1,
+      pageSize: 30,
+      isGuestbook: false,
+      isHistory: false
+    }, apiBase);
+    const hit = getPayloadRecords(listPayload).find(
+      (row) => String(firstNonEmpty(row?.id, row?.contactId, "")) === String(contactId) && Number(row?.accountId) > 0
+    );
+    if (hit) {
+      return String(Math.trunc(Number(hit.accountId)));
+    }
+  } catch {
+    // Fall back to GetContactInfo / GetAccountList.
+  }
+  const fromInfo = await resolveCampaignAccountId({ contactId }, apiBase);
+  if (Number(fromInfo) > 0) {
+    return String(Math.trunc(Number(fromInfo)));
+  }
+  return getDefaultGuardAccountId(apiBase);
+}
+
+async function warmUpUploadedImageUrl(url) {
+  if (!/^https?:\/\//i.test(String(url || ""))) return false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetchWithTimeout(url, { method: "GET" }, 10000, "Qiniu CDN warmup");
+      await res.arrayBuffer().catch(() => {});
+      if (res.ok) return true;
+    } catch {
+      // Retry once after short delay for Qiniu bucket-to-edge sync.
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  return false;
+}
+
+async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, apiBase = DEFAULT_API_BASE) {
+  const rawName = String(fileName || "").trim();
+  const safeName = /^[0-9a-f]{32}\.[a-z0-9]{2,6}$/i.test(rawName)
+    ? rawName
+    : createOssUploadFileName(rawName, contentType);
+  const configPayload = await postYouChatGuardApi("/ChatContent/GetOssConfig", { contactId, fileName: safeName }, apiBase);
+  const config = getPayloadData(configPayload) || {};
+  const endpoint = extractUploadEndpoint(config);
+  if (!endpoint) throw new Error("GetOssConfig 未返回可识别的上传地址");
+  const objectKey = buildOssObjectKey(config, safeName);
+  const publicHost = firstNonEmpty(config.qnDomain, config.qiniuDomain, endpoint);
+  const candidatePublicUrl = publicHost && objectKey ? joinUrl(publicHost, objectKey) : "";
+  const uploadResult = await uploadOssWithFailover({
+    primaryEndpoint: endpoint,
+    config,
+    objectKey,
+    fileName: safeName,
+    contentType: contentType || "image/jpeg",
+    buffer,
+    totalTimeoutMs: OSS_UPLOAD_TIMEOUT_MS,
+    verifyExistingUrl: candidatePublicUrl
+      ? () => warmUpUploadedImageUrl(candidatePublicUrl)
+      : null
+  });
+  if (!uploadResult.ok) throw new Error(describeOssUploadFailure(uploadResult.status, uploadResult.text));
+  const url = extractUploadedUrl(parseMaybeJson(uploadResult.text), publicHost, objectKey);
+  if (!url) throw new Error("图片上传完成但未生成外网地址");
+  await warmUpUploadedImageUrl(url);
+  return url;
+}
+
 async function ensureCampaignGuideUploaded(state, contactId, apiBase = DEFAULT_API_BASE) {
   if (/^https?:\/\//i.test(state.guideImageUrl || "")) return state.guideImageUrl;
   if (!fs.existsSync(CAMPAIGN_GUIDE_FILE)) throw new Error("大促巡检指南图不存在");
@@ -1078,26 +1289,37 @@ async function sendCampaignFindingGroup(findings, state, options = {}) {
   }
   const apiBase = options.apiBase || DEFAULT_API_BASE;
   const accountId = await resolveCampaignAccountId(first, apiBase);
-  const imageUrl = await ensureCampaignGuideUploaded(state, first.contactId, apiBase);
   const orderNos = [...new Set(active.map((finding) => finding.orderNo).filter(Boolean))];
-  const intro = `亲，AI巡检发现以下订单可能触发了达人渠道保底：${orderNos.join("、")}。`;
-  const explanation = "从订单佣金率和下单链路看，可能是在查询后又进入了达人直播间或橱窗，订单最终只按平台 0.1% 的保底佣金结算，所以没有按查询时的金额正常回馈。下次请先加购物车，转链后直接从购物车下单，期间不要再点达人或直播间链接。";
+  const sendPayload = campaignManager.resolveCampaignSendPayload(first, {
+    customMessage: options.customMessage,
+    includeGuideImage: options.includeGuideImage,
+    orderNos
+  });
+  const imageUrl = sendPayload.includeGuideImage
+    ? await ensureCampaignGuideUploaded(state, first.contactId, apiBase)
+    : "";
   const send = (content, contentType) => postYouChatApi("/ChatContent/SendMsg", {
     contactId: first.contactId,
     accountId,
     content,
     contentType
   }, apiBase);
-  await send(intro, 0);
-  await waitCampaign(280);
-  await send(imageUrl, 1);
-  await waitCampaign(280);
-  await send(explanation, 0);
+  for (let i = 0; i < sendPayload.texts.length; i += 1) {
+    await send(sendPayload.texts[i], 0);
+    if (i === 0 && imageUrl) {
+      await waitCampaign(280);
+      await send(imageUrl, 1);
+    }
+    if (i < sendPayload.texts.length - 1 || (imageUrl && sendPayload.texts.length === 1)) {
+      await waitCampaign(280);
+    }
+  }
   const now = new Date().toISOString();
   active.forEach((finding) => {
     finding.status = "sent";
     finding.sentAt = now;
     finding.sentMode = options.manual ? "manual" : "auto";
+    if (options.customMessage) finding.customerMessage = String(options.customMessage).trim();
     finding.updatedAt = now;
   });
   state.stats.sentCount = Number(state.stats.sentCount || 0) + active.length;
@@ -1108,20 +1330,46 @@ async function runCampaignSkillScan(reason = "manual", options = {}) {
   if (campaignScannerRuntime.running) {
     return { busy: true, state: readCampaignSkillState(), summary: { message: "大促巡检正在运行" } };
   }
+  const initial = readCampaignSkillState();
+  if (!initial.settings.globalEnabled) {
+    if (reason === "manual") {
+      throw new Error("大促巡检总开关已关闭，请先开启大促模式");
+    }
+    return { skipped: true, state: initial, summary: { message: "大促模式未开启" } };
+  }
+  if (!initial.settings.enabled && reason === "timer") {
+    return { skipped: true, state: initial, summary: { message: "大促自动巡检已关闭" } };
+  }
   campaignScannerRuntime.running = true;
   campaignScannerRuntime.lastStartedAt = new Date().toISOString();
   campaignScannerRuntime.lastError = "";
-  const state = readCampaignSkillState();
+  emitCampaignProgress({
+    running: true,
+    stage: "collecting",
+    percent: 5,
+    scannedContacts: 0,
+    totalContacts: 0,
+    candidatesFound: 0,
+    reviewedCount: 0,
+    totalToReview: 0
+  });
+  const state = initial;
   const settings = state.settings;
   const startedAt = Date.now();
   try {
-    if (!settings.enabled && reason === "timer") {
-      return { skipped: true, state, summary: { message: "大促巡检已关闭" } };
-    }
     const contacts = await collectCampaignContacts(settings, options, state);
     const candidates = [];
     const errors = [];
-    for (const contact of contacts) {
+    emitCampaignProgress({
+      running: true,
+      stage: "scanning_orders",
+      percent: 15,
+      scannedContacts: 0,
+      totalContacts: contacts.length,
+      candidatesFound: 0
+    });
+    for (let idx = 0; idx < contacts.length; idx += 1) {
+      const contact = contacts[idx];
       try {
         const [messages, orders] = await Promise.all([
           fetchCampaignMessages(contact, settings, options),
@@ -1134,27 +1382,53 @@ async function runCampaignSkillScan(reason = "manual", options = {}) {
       } catch (error) {
         errors.push(`${getCampaignContactId(contact) || getCampaignContactUserName(contact)}: ${error.message}`);
       }
+      const pct = contacts.length ? Math.round(15 + ((idx + 1) / contacts.length) * 45) : 60;
+      emitCampaignProgress({
+        running: true,
+        stage: "scanning_orders",
+        percent: pct,
+        scannedContacts: idx + 1,
+        totalContacts: contacts.length,
+        candidatesFound: candidates.length
+      });
     }
 
     const existingByKey = new Map(state.findings.map((finding) => [finding.key, finding]));
     const reviewed = [];
-    for (const candidate of candidates.slice(0, settings.maxAiReviewsPerRun)) {
+    const toReview = candidates.slice(0, settings.maxAiReviewsPerRun);
+    emitCampaignProgress({
+      running: true,
+      stage: "ai_review",
+      percent: 62,
+      reviewedCount: 0,
+      totalToReview: toReview.length
+    });
+    for (let idx = 0; idx < toReview.length; idx += 1) {
+      const candidate = toReview[idx];
       const existing = existingByKey.get(candidate.key) || null;
       if (existing && ["sent", "ignored"].includes(existing.status)) {
         existing.lastSeenAt = new Date().toISOString();
         existing.updatedAt = existing.lastSeenAt;
         reviewed.push(existing);
-        continue;
+      } else {
+        let review = null;
+        try {
+          review = await reviewCampaignCandidateWithAi(candidate, settings);
+        } catch (error) {
+          errors.push(`${candidate.orderNo}: ${error.message}`);
+        }
+        const finding = buildCampaignFinding(candidate, review, existing);
+        existingByKey.set(candidate.key, finding);
+        reviewed.push(finding);
       }
-      let review = null;
-      try {
-        review = await reviewCampaignCandidateWithAi(candidate, settings);
-      } catch (error) {
-        errors.push(`${candidate.orderNo}: ${error.message}`);
-      }
-      const finding = buildCampaignFinding(candidate, review, existing);
-      existingByKey.set(candidate.key, finding);
-      reviewed.push(finding);
+      const pct = toReview.length ? Math.round(62 + ((idx + 1) / toReview.length) * 33) : 95;
+      emitCampaignProgress({
+        running: true,
+        stage: "ai_review",
+        percent: pct,
+        reviewedCount: idx + 1,
+        totalToReview: toReview.length
+      });
     }
     candidates.slice(settings.maxAiReviewsPerRun).forEach((candidate) => {
       const existing = existingByKey.get(candidate.key) || null;
@@ -1163,7 +1437,7 @@ async function runCampaignSkillScan(reason = "manual", options = {}) {
     state.findings = [...existingByKey.values()];
 
     let autoSentGroups = 0;
-    if (settings.autoSend && reason !== "manual" && settings.maxAutoSendsPerRun > 0) {
+    if (settings.globalEnabled && settings.autoSend && reason !== "manual" && settings.maxAutoSendsPerRun > 0) {
       const grouped = new Map();
       reviewed.filter((finding) => finding.status === "pending" && finding.confidence >= settings.autoSendConfidence)
         .forEach((finding) => {
@@ -1194,6 +1468,11 @@ async function runCampaignSkillScan(reason = "manual", options = {}) {
     state.stats.lastError = errors.join(" | ").slice(0, 2000);
     const saved = writeCampaignSkillState(state);
     campaignScannerRuntime.lastCompletedAt = new Date().toISOString();
+    emitCampaignProgress({
+      running: false,
+      stage: "done",
+      percent: 100
+    });
     return {
       state: saved,
       summary: {
@@ -1211,6 +1490,11 @@ async function runCampaignSkillScan(reason = "manual", options = {}) {
     state.stats.lastScanReason = reason;
     writeCampaignSkillState(state);
     campaignScannerRuntime.lastError = error.message;
+    emitCampaignProgress({
+      running: false,
+      stage: "error",
+      percent: 0
+    });
     throw error;
   } finally {
     campaignScannerRuntime.running = false;
@@ -1252,6 +1536,21 @@ async function handleCampaignSkill(req, res) {
     }
     if (req.method === "POST" && pathname === "/local/campaign-skill/action") {
       const state = readCampaignSkillState();
+      if (payload.action === "ignore-all") {
+        const now = new Date().toISOString();
+        let count = 0;
+        state.findings.forEach((item) => {
+          if (["pending", "pending_review", "low_confidence", "send_error"].includes(item.status)) {
+            item.status = "ignored";
+            item.ignoredAt = now;
+            item.updatedAt = now;
+            count += 1;
+          }
+        });
+        const saved = writeCampaignSkillState(state);
+        sendJson(res, 200, { success: true, message: `已批量忽略 ${count} 条`, ...publicCampaignSkillState(saved) });
+        return;
+      }
       const finding = state.findings.find((item) => String(item.key) === String(payload.key || ""));
       if (!finding) throw new Error("没有找到该巡检结果");
       if (payload.action === "ignore") {
@@ -1260,7 +1559,11 @@ async function handleCampaignSkill(req, res) {
         finding.updatedAt = finding.ignoredAt;
       } else if (payload.action === "send") {
         if (finding.status === "sent") throw new Error("该订单已经发送过，已阻止重复发送");
-        await sendCampaignFindingGroup([finding], state, { manual: true });
+        await sendCampaignFindingGroup([finding], state, {
+          manual: true,
+          customMessage: payload.customMessage,
+          includeGuideImage: payload.includeGuideImage
+        });
       } else if (payload.action === "reopen") {
         finding.status = "pending";
         finding.updatedAt = new Date().toISOString();
@@ -1339,6 +1642,30 @@ async function handleReplySkills(req, res) {
   }
 
   sendJson(res, 405, { success: false, message: "Method not allowed" });
+}
+
+async function handleReplySkillCleanup(req, res) {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { success: false, message: "Method not allowed" });
+    return;
+  }
+  try {
+    const data = readReplySkills();
+    if (fs.existsSync(REPLY_SKILLS_FILE)) {
+      const backupFile = `${REPLY_SKILLS_FILE}.cleanup-${Date.now()}.bak`;
+      fs.copyFileSync(REPLY_SKILLS_FILE, backupFile);
+    }
+    const { skills, report } = cleanupSkillsCollection(data.skills || []);
+    const saved = writeReplySkills({ ...data, skills });
+    sendJson(res, 200, {
+      success: true,
+      message: `已清理话术库：净化关键词 ${report.cleanedKeywordsCount} 条，修正平台 ${report.fixedPlatformCount} 条，停用噪声 ${report.disabledNoisyCount} 条`,
+      report,
+      ...saved
+    });
+  } catch (error) {
+    sendJson(res, 400, { success: false, message: "清理话术库失败", error: error.message });
+  }
 }
 
 async function handleReplySkillLearn(req, res) {
@@ -1922,7 +2249,7 @@ function buildSkillTrainingItems(data, options = {}) {
     if (!include) return null;
     return {
       id: String(skill.id || ""),
-      title: String(skill.title || "未命名 skill"),
+      title: String(skill.title || "未命名话术"),
       source: String(skill.source || ""),
       enabled: skill.enabled !== false,
       allowAutoReply: Boolean(skill.allowAutoReply),
@@ -1978,7 +2305,7 @@ function summarizeSkillTrainingItems(items, date) {
   const overrideCount = items.reduce((sum, item) => sum + Number(item.manualOverrideCount || 0), 0);
   const imageCount = items.reduce((sum, item) => sum + (Array.isArray(item.imageUrls) ? item.imageUrls.length : 0), 0);
   const lines = [
-    `${date} 共整理 ${items.length} 条待审 skill。`,
+    `${date} 共整理 ${items.length} 条待审话术。`,
     `自动学习 ${learnedCount} 条，学习覆盖 ${overrideCount} 条，带图片 ${imageCount} 条。`,
     issueCount ? `其中 ${issueCount} 条建议人工复核，${dirtyCount} 条疑似脏学习优先处理。` : "当前没有明显异常项，可以逐条批准。"
   ];
@@ -1996,7 +2323,7 @@ function summarizeSkillTrainingItems(items, date) {
 function applySkillTrainingPatch(skill, patch = {}, action = "approve") {
   const now = new Date().toISOString();
   const next = { ...skill };
-  if (patch.title !== undefined) next.title = String(patch.title || next.title || "未命名 skill").trim();
+  if (patch.title !== undefined) next.title = String(patch.title || next.title || "未命名话术").trim();
   if (patch.platformKey !== undefined) next.platformKey = String(patch.platformKey || "").trim();
   if (patch.intentKey !== undefined) next.intentKey = String(patch.intentKey || "").trim();
   if (patch.learningStage !== undefined) next.learningStage = String(patch.learningStage || "").trim();
@@ -2292,7 +2619,8 @@ function buildSafeClientOptionsForSave(incoming = {}, current = {}) {
   dataBaseOptions.connectionString = String(
     incomingDatabaseOptions.connectionString ||
     currentDatabaseOptions.connectionString ||
-    FNOS_MYSQL_CONNECTION_STRING
+    FNOS_MYSQL_CONNECTION_STRING ||
+    buildMySQLConnectionStringFromEnv(readFnOSServiceEnv())
   ).trim();
 
   const commonOptions = {
@@ -3686,28 +4014,42 @@ async function handleOssUpload(req, res) {
     }
 
     const objectKey = payload.objectKey || buildOssObjectKey(config, fileName || createOssUploadFileName(fileName, contentType));
-    const form = buildOssFormData(config, objectKey, fileName, contentType, buffer);
+    const publicHost = firstNonEmpty(config.qnDomain, config.qiniuDomain, endpoint);
+    const candidatePublicUrl = publicHost && objectKey ? joinUrl(publicHost, objectKey) : "";
     stage = "upload_upstream";
-    const upstream = await fetchWithTimeout(endpoint, { method: "POST", body: form }, OSS_UPLOAD_TIMEOUT_MS, "OSS upload");
+    const upstream = await uploadOssWithFailover({
+      primaryEndpoint: endpoint,
+      config,
+      objectKey,
+      fileName,
+      contentType,
+      buffer,
+      totalTimeoutMs: OSS_UPLOAD_TIMEOUT_MS,
+      verifyExistingUrl: candidatePublicUrl
+        ? () => warmUpUploadedImageUrl(candidatePublicUrl)
+        : null
+    });
     stage = "read_upstream_response";
-    const text = await upstream.text();
+    const text = String(upstream.text || "");
+    const usedEndpoint = upstream.endpoint || endpoint;
     const parsed = parseMaybeJson(text);
-    const url = extractUploadedUrl(parsed, firstNonEmpty(config.qnDomain, config.qiniuDomain, endpoint), objectKey);
+    const url = extractUploadedUrl(parsed, publicHost, objectKey);
 
     captureApi({
       at: new Date().toISOString(),
       method: req.method,
       url: req.url,
-      target: endpoint,
+      target: usedEndpoint,
       status: upstream.status,
       requestBody: JSON.stringify({
         fileName,
         contentType,
         bytes: buffer.length,
         objectKey,
+        attempts: upstream.attempts || [],
         config: summarizeUploadConfig(config)
       }),
-      responseContentType: upstream.headers.get("content-type") || "",
+      responseContentType: String(upstream.headers?.["content-type"] || ""),
       responseBody: trimCaptureText(text, 1200)
     });
 
@@ -3715,12 +4057,13 @@ async function handleOssUpload(req, res) {
       success: upstream.ok,
       status: upstream.status,
       message: upstream.ok ? "" : describeOssUploadFailure(upstream.status, text),
-      retryable: upstream.status >= 500,
+      retryable: upstream.ok ? false : (upstream.retryable ?? (upstream.status >= 500 || upstream.status === 408 || upstream.status === 429)),
       url,
       objectKey,
       bytes: buffer.length,
       elapsedMs: Date.now() - startedAt,
-      endpointHost: getUploadEndpointHost(endpoint),
+      endpointHost: getUploadEndpointHost(usedEndpoint),
+      attempts: upstream.attempts || [],
       response: trimCaptureText(text, 1200)
     });
   } catch (error) {
@@ -3764,9 +4107,42 @@ function parseMaybeJson(text) {
   }
 }
 
-function getMessage(payload) {
-  if (!payload || typeof payload !== "object") return "";
-  return payload.message || payload.msg || payload.error || payload.error_msg || "";
+function getMessage(payload, seen = null) {
+  if (!payload) return "";
+  if (typeof payload === "string") return payload.trim();
+  if (typeof payload !== "object") return "";
+  const visited = seen || new Set();
+  if (visited.has(payload)) return "";
+  visited.add(payload);
+
+  for (const key of ["message", "msg", "error_msg", "detail"]) {
+    const val = payload[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (val && typeof val === "object") {
+      const nested = getMessage(val, visited);
+      if (nested) return nested;
+    }
+  }
+  if (payload.error) {
+    if (typeof payload.error === "string" && payload.error.trim()) return payload.error.trim();
+    if (typeof payload.error === "object") {
+      const nested = getMessage(payload.error, visited);
+      if (nested) return nested;
+      try {
+        const serialized = JSON.stringify(payload.error);
+        if (serialized && serialized !== "{}" && serialized !== "[]") return serialized.slice(0, 180);
+      } catch {
+        // Ignore serialization failure.
+      }
+    }
+  }
+  if (payload.data && typeof payload.data === "object") {
+    for (const key of ["msg", "message", "error_msg", "detail", "error"]) {
+      const nested = getMessage(payload.data[key], visited);
+      if (nested) return nested;
+    }
+  }
+  return "";
 }
 
 function parseRequestPayload(buffer, req) {
@@ -4273,7 +4649,15 @@ async function ensureServerSignalRConnection(apiBase, accountId) {
       notices.counts[name] = (notices.counts[name] || 0) + 1;
       notices.lastAt = new Date().toISOString();
       notices.lastName = name;
-      if (["msgNotice", "allMsgNotice", "accessIn", "msgShutDown", "unBound"].includes(name)) contactPager.invalidate();
+      if (["msgNotice", "allMsgNotice", "timeoutNotice", "accessIn", "msgShutDown", "unBound"].includes(name)) contactPager.invalidate();
+      if (["msgNotice", "allMsgNotice", "timeoutNotice", "unBound"].includes(name)) {
+        scheduleTaobaoBindGuardScan(`signalr:${name}`);
+      }
+      sessionHub.broadcast(key, "hub_notice", {
+        type: name,
+        at: notices.lastAt,
+        accountId: normalizedAccountId
+      });
     });
 
     connection.onclose((error) => {
@@ -4358,6 +4742,8 @@ async function handleSignalROnline(req, res) {
   const payload = parseRequestPayload(body, req);
   const apiBase = normalizeApiBase(payload.apiBase || DEFAULT_API_BASE);
   const accountId = signalRPolicy.normalizeAccountId(payload.accountId);
+  const clientId = String(payload.clientId || req.headers["x-youchat-client-id"] || "").trim() || `legacy-${Date.now()}`;
+  const deviceLabel = String(payload.deviceLabel || "Web 工作台").trim().slice(0, 64);
 
   if (!accountId) {
     sendJson(res, 400, { success: false, message: "SignalR requires a positive Int32 customer-service account ID" });
@@ -4371,12 +4757,24 @@ async function handleSignalROnline(req, res) {
       const key = getSignalRConnectionKey(candidateBase, accountId);
       const cached = signalRHubConnections.get(key);
       const registrationAge = Date.now() - Number(cached?.lastRegisteredAt || 0);
-      if (registrationAge >= SIGNALR_REGISTRATION_REFRESH_MS) {
-        await registerSignalRClient(connection, candidateBase, accountId, {
-          isReconnect: true,
-          reason: "online-refresh"
+      if (registrationAge >= SIGNALR_REGISTRATION_REFRESH_MS || payload.forceRegister) {
+        await sessionHub.runLockedRegistration(key, async () => {
+          const latestCached = signalRHubConnections.get(key);
+          const latestAge = Date.now() - Number(latestCached?.lastRegisteredAt || 0);
+          if (latestAge >= SIGNALR_REGISTRATION_REFRESH_MS || payload.forceRegister) {
+            await registerSignalRClient(connection, candidateBase, accountId, {
+              isReconnect: true,
+              reason: "online-refresh"
+            });
+          }
         });
       }
+      const lease = sessionHub.touchLease(key, {
+        clientId,
+        deviceLabel,
+        accountId,
+        signalRBase: getSignalRBaseUrl(candidateBase)
+      });
       const status = getSignalRConnectionStatus(candidateBase, accountId, connection);
       sendJson(res, 200, {
         success: true,
@@ -4385,6 +4783,9 @@ async function handleSignalROnline(req, res) {
         resolvedApiBase: candidateBase,
         hubUrl: status.hubUrl,
         accountId,
+        clientId: lease.clientId,
+        activeClients: lease.activeClients,
+        devices: lease.devices,
         state: status.state,
         lastUsedAt: status.lastUsedAt,
         lastRegisteredAt: status.lastRegisteredAt,
@@ -4425,6 +4826,8 @@ async function handleSignalROffline(req, res) {
   const payload = parseRequestPayload(body, req);
   const apiBase = normalizeApiBase(payload.apiBase || DEFAULT_API_BASE);
   const accountId = signalRPolicy.normalizeAccountId(payload.accountId);
+  const clientId = String(payload.clientId || req.headers["x-youchat-client-id"] || "").trim();
+  const forceGlobal = Boolean(payload.forceGlobal);
 
   if (!accountId) {
     sendJson(res, 400, { success: false, message: "SignalR accountId is required" });
@@ -4433,8 +4836,25 @@ async function handleSignalROffline(req, res) {
 
   const closed = [];
   const attempts = [];
+  let remainingTotal = 0;
+  let remainingDevices = [];
+  let detachedOnly = false;
+
   for (const candidateBase of getApiBaseCandidates(apiBase)) {
     const key = getSignalRConnectionKey(candidateBase, accountId);
+    const leaseInfo = clientId && !forceGlobal
+      ? sessionHub.removeLease(key, clientId)
+      : { removed: false, remainingClients: sessionHub.getClientCount(key), devices: sessionHub.listDevices(key) };
+
+    if (!forceGlobal && leaseInfo.remainingClients > 0) {
+      detachedOnly = true;
+      remainingTotal = Math.max(remainingTotal, leaseInfo.remainingClients);
+      remainingDevices = leaseInfo.devices;
+      closed.push({ apiBase: candidateBase, state: "detached", remainingClients: leaseInfo.remainingClients });
+      continue;
+    }
+
+    if (forceGlobal) sessionHub.clearHubLeases(key);
     const cached = signalRHubConnections.get(key);
     const connection = cached?.connection;
     if (!connection) {
@@ -4465,7 +4885,7 @@ async function handleSignalROffline(req, res) {
     }
   }
 
-  if (attempts.length && !closed.some((item) => item.state === "closed")) {
+  if (attempts.length && !closed.some((item) => item.state === "closed" || item.state === "detached")) {
     sendJson(res, 502, {
       success: false,
       message: "SignalR offline unregister failed",
@@ -4482,6 +4902,9 @@ async function handleSignalROffline(req, res) {
     source: "node-signalr-offline",
     apiBase,
     accountId,
+    detachedOnly,
+    remainingClients: remainingTotal,
+    devices: remainingDevices,
     closed,
     failedAttempts: attempts
   });
@@ -4499,6 +4922,7 @@ async function handleSignalRConsume(req, res) {
   const accountId = signalRPolicy.normalizeAccountId(payload.accountId);
   const contactId = Number(payload.contactId || 0);
   const msgId = Number(payload.msgId || 0);
+  const byClientId = String(payload.clientId || req.headers["x-youchat-client-id"] || "").trim();
 
   if (!accountId) {
     sendJson(res, 400, { success: false, message: "SignalR accountId is required" });
@@ -4521,6 +4945,12 @@ async function handleSignalRConsume(req, res) {
       const key = getSignalRConnectionKey(candidateBase, accountId);
       const cached = signalRHubConnections.get(key);
       if (cached) cached.lastUsedAt = Date.now();
+      sessionHub.broadcast(key, "contact_read", {
+        contactId,
+        msgId: Number.isFinite(msgId) ? msgId : 0,
+        byClientId,
+        at: new Date().toISOString()
+      });
       sendJson(res, 200, {
         success: true,
         source: "node-signalr",
@@ -4553,6 +4983,136 @@ async function handleSignalRConsume(req, res) {
     msgId: Number.isFinite(msgId) ? msgId : 0,
     attempts
   });
+}
+
+async function handleSseEvents(req, res) {
+  if (req.method !== "GET") {
+    sendJson(res, 405, { success: false, message: "Method not allowed" });
+    return;
+  }
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const accountId = signalRPolicy.normalizeAccountId(url.searchParams.get("accountId"));
+  if (!accountId) {
+    sendJson(res, 400, { success: false, message: "Valid Int32 accountId is required" });
+    return;
+  }
+  const requestedBase = normalizeApiBase(url.searchParams.get("apiBase") || DEFAULT_API_BASE);
+  const candidates = getApiBaseCandidates(requestedBase);
+  const resolvedBase = candidates[0] || requestedBase;
+  const key = getSignalRConnectionKey(resolvedBase, accountId);
+  const clientId = String(url.searchParams.get("clientId") || "").trim();
+  const deviceLabel = String(url.searchParams.get("deviceLabel") || "Web 工作台").trim();
+
+  sessionHub.attachSse(key, req, res, {
+    clientId,
+    deviceLabel,
+    accountId,
+    signalRBase: getSignalRBaseUrl(resolvedBase)
+  });
+
+  ensureServerSignalRConnection(resolvedBase, accountId).catch(() => {});
+}
+
+function handleSessionStatus(req, res) {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const accountId = signalRPolicy.normalizeAccountId(url.searchParams.get("accountId") || "2") || "2";
+  const requestedBase = normalizeApiBase(url.searchParams.get("apiBase") || DEFAULT_API_BASE);
+  const candidates = getApiBaseCandidates(requestedBase);
+  let matchedDevices = [];
+  let matchedSignalR = null;
+  for (const candidateBase of candidates) {
+    const key = getSignalRConnectionKey(candidateBase, accountId);
+    const devices = sessionHub.listDevices(key);
+    const status = getSignalRConnectionStatus(candidateBase, accountId);
+    if (devices.length || status.state === "Connected") {
+      matchedDevices = devices;
+      matchedSignalR = status;
+      break;
+    }
+    if (!matchedSignalR) matchedSignalR = status;
+  }
+  sendJson(res, 200, {
+    success: true,
+    accountId,
+    activeClients: matchedDevices.length,
+    devices: matchedDevices,
+    signalr: matchedSignalR
+  });
+}
+
+async function handleFocusState(req, res) {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  if (url.pathname === "/local/focus-state") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { success: false, message: "Method not allowed" });
+      return;
+    }
+    const accountId = url.searchParams.get("accountId") || "default";
+    sendJson(res, 200, {
+      success: true,
+      ...focusWatermarkStore.getAccountState(accountId)
+    });
+    return;
+  }
+
+  if (url.pathname === "/local/focus-state/ack") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { success: false, message: "Method not allowed" });
+      return;
+    }
+    const body = await readBody(req);
+    const payload = parseRequestPayload(body, req);
+    const accountId = payload.accountId || "default";
+    const byClientId = String(payload.clientId || req.headers["x-youchat-client-id"] || "").trim();
+
+    if (Array.isArray(payload.items)) {
+      const batch = focusWatermarkStore.ackBatch(accountId, payload.items);
+      for (const item of batch.results) {
+        if (!item.changed) continue;
+        sessionHub.broadcastAll("focus_watermark", {
+          accountId: item.accountId,
+          contactId: item.contactId,
+          watermark: item.watermark,
+          byClientId,
+          at: new Date().toISOString()
+        });
+      }
+      sendJson(res, 200, {
+        success: true,
+        accountId: batch.accountId,
+        changedCount: batch.changedCount,
+        results: batch.results
+      });
+      return;
+    }
+
+    const contactId = String(payload.contactId || "").trim();
+    if (!contactId) {
+      sendJson(res, 400, { success: false, message: "contactId is required" });
+      return;
+    }
+    const result = focusWatermarkStore.ackContact(accountId, contactId, {
+      handledBeforeTime: payload.handledBeforeTime,
+      seenKeys: payload.seenKeys,
+      updatedAt: payload.updatedAt
+    });
+    if (result.changed) {
+      sessionHub.broadcastAll("focus_watermark", {
+        accountId: result.accountId,
+        contactId: result.contactId,
+        watermark: result.watermark,
+        byClientId,
+        at: new Date().toISOString()
+      });
+    }
+    sendJson(res, 200, {
+      success: true,
+      ...result
+    });
+    return;
+  }
+
+  sendJson(res, 404, { success: false, message: "Focus state endpoint not found" });
 }
 
 function isAllowedApiTarget(value) {
@@ -4671,13 +5231,15 @@ function getAiModelsUrl(baseUrl) {
 
 function getProviderPresetById(providerId = "") {
   const key = String(providerId || "").trim();
-  return (key && AI_PROVIDER_PRESETS[key]) || null;
+  const { presets } = getAiProvidersState();
+  return (key && presets[key]) || null;
 }
 
 function findProviderByBaseUrl(baseUrl = "") {
   const normalized = normalizeAiBaseUrlForModels(baseUrl);
   if (!normalized) return null;
-  return Object.entries(AI_PROVIDER_PRESETS).find(([, preset]) => (
+  const { presets } = getAiProvidersState();
+  return Object.entries(presets).find(([, preset]) => (
     normalizeAiBaseUrlForModels(preset?.baseUrl) === normalized
   )) || null;
 }
@@ -4758,6 +5320,7 @@ function safeUrlHost(value) {
 // no configured provider holds a key. The key lives only in gitignored
 // config/ai-providers.json and is injected here so it never ships to browsers.
 function resolveServerAiProvider(providerId, baseUrl) {
+  const { presets } = getAiProvidersState();
   const pick = (preset) => {
     if (!preset || typeof preset !== "object") return null;
     const key = String(preset.apiKey || "").trim();
@@ -4765,13 +5328,13 @@ function resolveServerAiProvider(providerId, baseUrl) {
     return { apiKey: key, baseUrl: String(preset.baseUrl || "").trim(), authType: preset.authType };
   };
   const id = String(providerId || "").trim();
-  if (id && AI_PROVIDER_PRESETS[id]) {
-    const direct = pick(AI_PROVIDER_PRESETS[id]);
+  if (id && presets[id]) {
+    const direct = pick(presets[id]);
     if (direct) return direct;
   }
   const wantHost = safeUrlHost(baseUrl);
   if (wantHost) {
-    for (const preset of Object.values(AI_PROVIDER_PRESETS)) {
+    for (const preset of Object.values(presets)) {
       if (safeUrlHost(preset && preset.baseUrl) === wantHost) {
         const matched = pick(preset);
         if (matched) return matched;
@@ -4781,18 +5344,75 @@ function resolveServerAiProvider(providerId, baseUrl) {
   return null;
 }
 
+const SUB2_FALLBACK_CHAT_MODELS = ["gpt-6-luna", "gpt-5.6-luna", "gpt-6-sol", "gpt-5.4-mini"];
+
+function isRetryableAiModelFailure(status, text = "") {
+  const code = Number(status || 0);
+  const body = String(text || "");
+  if (code === 429) {
+    if (/订阅|到期|14015/.test(body)) return false;
+    return true;
+  }
+  if ((code === 400 || code === 404) && /model_not_found|not supported/i.test(body)) {
+    return true;
+  }
+  return false;
+}
+
+function getFallbackChatModelsForProxy(providerId = "", resolvedBaseUrl = "", failedModel = "") {
+  if (isCodeBuddyTarget(resolvedBaseUrl)) return [];
+  const id = String(providerId || "").trim().toLowerCase();
+  const host = safeUrlHost(resolvedBaseUrl);
+  const isSub2 = id === "sub2" || host === "sub2.sn55.cn";
+  const preset = getProviderPresetById(providerId) || findProviderByBaseUrl(resolvedBaseUrl)?.[1] || {};
+  const presetOptions = Array.isArray(preset.modelOptions) ? preset.modelOptions : [];
+  const rawList = isSub2
+    ? [...SUB2_FALLBACK_CHAT_MODELS, ...presetOptions]
+    : presetOptions;
+  if (!rawList.length) return [];
+
+  const failed = String(failedModel || "").trim();
+  const deadLegacy = new Set(["gpt-4.1", "gpt-4o-mini"]);
+  const filtered = [];
+  for (const item of rawList) {
+    const model = String(item || "").trim();
+    if (!model || model === failed) continue;
+    if (/image|audio|realtime|codex|embed/i.test(model)) continue;
+    if (isSub2 && deadLegacy.has(model)) continue;
+    if (!filtered.includes(model)) filtered.push(model);
+  }
+  return filtered.slice(0, 2);
+}
+
 function handleAiProvidersConfig(_req, res) {
   // Strip the key before it leaves the process; expose only whether one exists
   // so the browser can enable AI without ever holding the secret.
+  const { defaultProvider, presets } = getAiProvidersState();
   const providers = {};
-  for (const [id, preset] of Object.entries(AI_PROVIDER_PRESETS)) {
+  for (const [id, preset] of Object.entries(presets)) {
     if (!preset || typeof preset !== "object") continue;
     const { apiKey, ...rest } = preset;
-    providers[id] = { ...rest, hasKey: Boolean(String(apiKey || "").trim()) };
+    let modelOptions = Array.isArray(rest.modelOptions) ? [...rest.modelOptions] : [];
+    if (id === "sub2") {
+      const selectedModel = String(rest.model || "").trim();
+      const merged = [];
+      for (const m of [...SUB2_FALLBACK_CHAT_MODELS, ...modelOptions]) {
+        const clean = String(m || "").trim();
+        if (!clean) continue;
+        if ((clean === "gpt-4.1" || clean === "gpt-4o-mini") && clean !== selectedModel) continue;
+        if (!merged.includes(clean)) merged.push(clean);
+      }
+      modelOptions = merged;
+    }
+    providers[id] = {
+      ...rest,
+      modelOptions,
+      hasKey: Boolean(String(apiKey || "").trim())
+    };
   }
   sendJson(res, 200, {
     success: true,
-    defaultProvider: DEFAULT_AI_PROVIDER,
+    defaultProvider,
     providers
   });
 }
@@ -4861,6 +5481,7 @@ async function proxyApi(req, res) {
   const started = Date.now();
 
   const headers = sanitizeProxyRequestHeaders(req.headers);
+  if (headers.authorization) latestYouChatAuthorization = headers.authorization;
 
   const options = {
     method: req.method,
@@ -4937,6 +5558,45 @@ async function proxyApi(req, res) {
     res.writeHead(upstream.status, responseHeaders);
     res.end(buffer);
 
+    if (upstream.ok) {
+      if (/^\/ChatContent\/(GetList|GetChatContentList)$/i.test(cleanedPath)) {
+        setImmediate(() => {
+          try {
+            const reqInput = parseRequestPayload(body, req);
+            const parsedRes = parseMaybeJson(buffer.toString("utf8"));
+            const records = getPayloadRecords(parsedRes);
+            const cid = String(reqInput.contactId || records[0]?.contactId || "").trim();
+            if (cid && records.length) {
+              taobaoBindGuard.inspectContactMessages({
+                id: cid,
+                contactId: cid,
+                accountId: String(reqInput.accountId || "").trim(),
+                userName: reqInput.userName || records[0]?.userName || ""
+              }, records).catch(() => {});
+            }
+          } catch {
+            // Non-blocking passive hook.
+          }
+        });
+      } else if (/^\/Order\/GetPageList$/i.test(cleanedPath)) {
+        setImmediate(() => {
+          try {
+            const reqInput = parseRequestPayload(body, req);
+            const ot = Number(reqInput.orderType);
+            if (Number.isInteger(ot) && ot >= 0) {
+              const parsedRes = parseMaybeJson(buffer.toString("utf8"));
+              const rows = getPayloadRecords(parsedRes);
+              if (rows.length) {
+                taobaoBindGuard.recordObservedOrders(ot, rows);
+              }
+            }
+          } catch {
+            // Non-blocking passive hook.
+          }
+        });
+      }
+    }
+
     captureApi({
       at: new Date().toISOString(),
       method: req.method,
@@ -4974,6 +5634,51 @@ async function proxyApi(req, res) {
       failedAttempts
     });
   }
+}
+
+async function postUpstreamAiWithFallback({
+  targetUrl,
+  requestHeaders,
+  payload,
+  providerId = "",
+  baseUrl = "",
+  timeoutMs = AI_PROXY_TIMEOUT_MS,
+  autoFallback = true,
+  label = "AI request"
+}) {
+  const upstream = await fetchWithTimeout(targetUrl, {
+    method: "POST",
+    headers: requestHeaders,
+    body: JSON.stringify(payload)
+  }, timeoutMs, label);
+  const text = await upstream.text();
+  const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
+
+  if (!upstream.ok && autoFallback && !isCodeBuddyTarget(targetUrl.toString()) && isRetryableAiModelFailure(upstream.status, text)) {
+    const fallbacks = getFallbackChatModelsForProxy(providerId, baseUrl, payload.model);
+    for (const fallbackModel of fallbacks) {
+      try {
+        const fbUpstream = await fetchWithTimeout(targetUrl, {
+          method: "POST",
+          headers: requestHeaders,
+          body: JSON.stringify({ ...payload, model: fallbackModel })
+        }, Math.min(timeoutMs, 30000), `${label} fallback (${fallbackModel})`);
+        const fbText = await fbUpstream.text();
+        if (fbUpstream.ok) {
+          return {
+            upstream: fbUpstream,
+            text: fbText,
+            contentType: fbUpstream.headers.get("content-type") || "application/json; charset=utf-8",
+            fallbackModel
+          };
+        }
+      } catch {
+        // Continue to next candidate or return original failure.
+      }
+    }
+  }
+
+  return { upstream, text, contentType, fallbackModel: "" };
 }
 
 async function proxyAi(req, res) {
@@ -5054,16 +5759,21 @@ async function proxyAi(req, res) {
 
   try {
     const authHeaders = getAiAuthHeaders(apiKey, resolvedAuthType, targetUrl.toString());
-    const upstream = await fetchWithTimeout(targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...authHeaders
-      },
-      body: JSON.stringify(payload)
-    }, AI_PROXY_TIMEOUT_MS, "AI proxy");
-    const text = await upstream.text();
-    const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
+    const requestHeaders = {
+      "Content-Type": "application/json",
+      ...authHeaders
+    };
+    const { upstream, text, contentType, fallbackModel } = await postUpstreamAiWithFallback({
+      targetUrl,
+      requestHeaders,
+      payload,
+      providerId: incoming.providerId,
+      baseUrl: resolvedBaseUrl,
+      timeoutMs: AI_PROXY_TIMEOUT_MS,
+      autoFallback: incoming.autoFallback !== false,
+      label: "AI proxy"
+    });
+
     if (isCodeBuddyTarget(targetUrl.toString()) && /text\/event-stream|stream/i.test(contentType)) {
       const converted = convertCodeBuddyStreamToJson(text, payload.model);
       res.writeHead(upstream.status, {
@@ -5076,13 +5786,18 @@ async function proxyAi(req, res) {
       res.end(JSON.stringify(converted));
       return;
     }
-    res.writeHead(upstream.status, {
+    const headers = {
       "Content-Type": contentType,
       "Cache-Control": "no-store",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "*",
       "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-    });
+    };
+    if (fallbackModel) {
+      headers["X-YouChat-AI-Fallback-Model"] = fallbackModel;
+      headers["Access-Control-Expose-Headers"] = "X-YouChat-AI-Fallback-Model";
+    }
+    res.writeHead(upstream.status, headers);
     res.end(text);
   } catch (error) {
     sendJson(res, 502, {
@@ -5225,6 +5940,235 @@ async function handleAiModels(req, res) {
   }
 }
 
+async function handleOperatorBridge(req, res) {
+  const pathname = new URL(req.url, `http://localhost:${PORT}`).pathname;
+  if (req.method === "GET" && pathname === "/local/operator/status") {
+    sendJson(res, 200, operatorBridge.getStatus());
+    return;
+  }
+  if (req.method === "POST" && pathname === "/local/operator/config") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      operatorBridge.saveConfig({
+        token: body.token,
+        clear: Boolean(body.clear),
+        timeType: body.timeType,
+        baseUrl: body.baseUrl
+      });
+      sendJson(res, 200, operatorBridge.getStatus());
+    } catch (error) {
+      sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+  if (req.method === "POST" && pathname === "/local/operator/tb-orders") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const result = await operatorBridge.queryTbOrders(body);
+      sendJson(res, 200, { success: true, ...result });
+    } catch (error) {
+      const msg = getMessage(error) || String(error);
+      const status = /未配置|缺少/.test(msg) ? 400 : 502;
+      sendJson(res, status, { success: false, message: msg });
+    }
+    return;
+  }
+  sendJson(res, 404, { success: false, message: "Operator endpoint not found" });
+}
+
+async function handleAlimamaBridge(req, res) {
+  const urlObj = new URL(req.url, `http://localhost:${PORT}`);
+  const pathname = urlObj.pathname;
+
+  if (pathname.startsWith("/local/alimama/bridge/")) {
+    const auth = alimamaBridge.verifyBridgeAuth(req, urlObj);
+    if (!auth.ok) {
+      sendJson(res, 401, { success: false, message: auth.message });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/local/alimama/bridge/heartbeat") {
+      try {
+        const body = parseRequestPayload(await readBody(req), req);
+        sendJson(res, 200, alimamaBridge.recordWorkerHeartbeat(body));
+      } catch (error) {
+        sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+      }
+      return;
+    }
+    if (req.method === "POST" && pathname === "/local/alimama/bridge/sync-auth") {
+      try {
+        const body = parseRequestPayload(await readBody(req), req);
+        sendJson(res, 200, alimamaBridge.syncWorkerAuthAccounts(
+          body.workerId || body.machineName || "default-win",
+          body.machineName || "Windows 助手",
+          body.authAccounts || body.accounts || []
+        ));
+      } catch (error) {
+        sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+      }
+      return;
+    }
+    if (req.method === "GET" && pathname === "/local/alimama/bridge/worker-stream") {
+      const workerId = String(urlObj.searchParams.get("workerId") || "default-win").trim();
+      const machineName = String(urlObj.searchParams.get("machineName") || "Windows 助手").trim();
+      alimamaBridge.registerWorkerStream(workerId, res, { machineName });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/local/alimama/bridge/task-result") {
+      try {
+        const body = parseRequestPayload(await readBody(req), req);
+        const ack = alimamaBridge.resolveWorkerTask(body);
+        sendJson(res, ack.found ? 200 : 404, { success: ack.found, ...ack });
+      } catch (error) {
+        sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+      }
+      return;
+    }
+    sendJson(res, 404, { success: false, message: "Alimama bridge worker endpoint not found" });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/local/alimama/status") {
+    const probeLocal = urlObj.searchParams.get("probeLocal") === "1";
+    const status = await alimamaBridge.getStatusAsync({ probeLocal });
+    sendJson(res, 200, status);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/config") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const next = alimamaBridge.saveConfig(body);
+      sendJson(res, 200, next);
+    } catch (error) {
+      sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/query") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const result = await alimamaBridge.queryOrders(body);
+      sendJson(res, 200, { success: true, ...result });
+    } catch (error) {
+      const msg = getMessage(error) || String(error);
+      const status = /未连接|未配置|缺少|不能为空/.test(msg) ? 400 : 502;
+      sendJson(res, status, { success: false, message: msg });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/diagnose") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const result = await alimamaBridge.diagnoseOrder(body);
+      sendJson(res, 200, { success: true, ...result });
+    } catch (error) {
+      const msg = getMessage(error) || String(error);
+      const status = /未连接|未配置|请提供|不能为空/.test(msg) ? 400 : 502;
+      sendJson(res, status, { success: false, message: msg });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/account-action") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const result = await alimamaBridge.triggerAccountAction(body);
+      sendJson(res, 200, { success: true, ...result });
+    } catch (error) {
+      const msg = getMessage(error) || String(error);
+      const status = /仅 Windows|未连接|未配置/.test(msg) ? 400 : 502;
+      sendJson(res, status, { success: false, message: msg });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/render-cert") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const rendered = await alimamaBridge.renderCertCard(body);
+      sendJson(res, 200, { success: true, ...rendered });
+    } catch (error) {
+      sendJson(res, 500, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/local/alimama/guard/status") {
+    sendJson(res, 200, { success: true, ...taobaoBindGuard.getStatus() });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/config") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      sendJson(res, 200, { success: true, ...taobaoBindGuard.saveSettings(body) });
+    } catch (error) {
+      sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/sample-prefixes") {
+    try {
+      const resSample = await taobaoBindGuard.sampleOrderPrefixes("manual");
+      sendJson(res, 200, { ...resSample, status: taobaoBindGuard.getStatus() });
+    } catch (error) {
+      sendJson(res, 502, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/scan") {
+    try {
+      const resScan = await taobaoBindGuard.scanRecentContacts("manual");
+      sendJson(res, 200, { success: true, ...resScan, status: taobaoBindGuard.getStatus() });
+    } catch (error) {
+      sendJson(res, 502, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/clear-cooldown") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const nextStatus = taobaoBindGuard.clearCooldown(body.orderNo || "");
+      sendJson(res, 200, { success: true, status: nextStatus });
+    } catch (error) {
+      sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/retry") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const retryRes = await taobaoBindGuard.retryOrderSend(body);
+      sendJson(res, 200, retryRes);
+    } catch (error) {
+      const msg = getMessage(error) || String(error);
+      const status = /需要提供|未挂载/.test(msg) ? 400 : 502;
+      sendJson(res, status, { success: false, message: msg });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/local/alimama/guard/render-callback") {
+    try {
+      const body = parseRequestPayload(await readBody(req), req);
+      const found = resolveBrowserCertRender(body);
+      sendJson(res, found ? 200 : 404, { success: found });
+    } catch (error) {
+      sendJson(res, 400, { success: false, message: getMessage(error) || String(error) });
+    }
+    return;
+  }
+
+  sendJson(res, 404, { success: false, message: "Alimama endpoint not found" });
+}
+
 function serveStatic(req, res) {
   const requestPath = new URL(req.url, `http://localhost:${PORT}`).pathname;
   const safePath = requestPath === "/" ? "/index.html" : requestPath;
@@ -5252,6 +6196,7 @@ function serveStatic(req, res) {
 }
 
 async function stopSignalRHubConnections() {
+  sessionHub.closeAll();
   const connections = [...signalRHubConnections.values()].map((entry) => entry.connection).filter(Boolean);
   signalRHubConnections.clear();
   await Promise.allSettled(connections.map((connection) => connection.stop()));
@@ -5288,8 +6233,38 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.url.startsWith("/local/reply-skills/cleanup")) {
+    await handleReplySkillCleanup(req, res);
+    return;
+  }
+
   if (req.url.startsWith("/local/reply-skills/learn")) {
     await handleReplySkillLearn(req, res);
+    return;
+  }
+
+  if (req.url.startsWith("/local/events")) {
+    await handleSseEvents(req, res);
+    return;
+  }
+
+  if (req.url.startsWith("/local/session/status")) {
+    handleSessionStatus(req, res);
+    return;
+  }
+
+  if (req.url.startsWith("/local/focus-state")) {
+    await handleFocusState(req, res);
+    return;
+  }
+
+  if (req.url.startsWith("/local/operator/")) {
+    await handleOperatorBridge(req, res);
+    return;
+  }
+
+  if (req.url.startsWith("/local/alimama/")) {
+    await handleAlimamaBridge(req, res);
     return;
   }
 
@@ -5354,15 +6329,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.url.startsWith("/health")) {
+    const aiState = getAiProvidersState();
+    const campaignState = readCampaignSkillState();
     sendJson(res, 200, {
       ok: true,
       apiBase: DEFAULT_API_BASE,
       browserApiBase: BROWSER_API_BASE || DEFAULT_API_BASE,
-      aiBase: DEFAULT_AI_BASE,
-      aiModel: DEFAULT_AI_MODEL,
-      aiProvider: DEFAULT_AI_PROVIDER,
+      aiBase: aiState.defaultBase,
+      aiModel: aiState.defaultModel,
+      aiProvider: aiState.defaultProvider,
       campaignSkill: {
+        globalEnabled: Boolean(campaignState.settings.globalEnabled),
+        enabled: Boolean(campaignState.settings.enabled),
         running: campaignScannerRuntime.running,
+        progress: campaignScannerRuntime.progress,
         lastCompletedAt: campaignScannerRuntime.lastCompletedAt,
         lastError: campaignScannerRuntime.lastError
       },
@@ -5402,19 +6382,35 @@ function startDatabaseGuard() {
 
 function startCampaignSkillScanner() {
   const state = readCampaignSkillState();
-  console.log(`Campaign skill: ${state.settings.enabled ? "enabled" : "disabled"}, checking every ${Math.round(CAMPAIGN_SCAN_INTERVAL_MS / 60000)} minute(s)`);
-  if (state.settings.enabled) {
+  const active = Boolean(state.settings.globalEnabled && state.settings.enabled);
+  console.log(`Campaign skill: global=${Boolean(state.settings.globalEnabled)}, auto=${active ? "enabled" : "disabled"}, checking every ${Math.round(CAMPAIGN_SCAN_INTERVAL_MS / 60000)} minute(s)`);
+  if (active) {
     setTimeout(() => runCampaignSkillScan("startup").catch((error) => {
       console.error(`Campaign startup scan failed: ${error.message}`);
     }), 60000);
   }
   setInterval(() => {
     const current = readCampaignSkillState();
-    if (!current.settings.enabled) return;
+    if (!current.settings.globalEnabled || !current.settings.enabled) return;
     runCampaignSkillScan("timer").catch((error) => {
       console.error(`Campaign timer scan failed: ${error.message}`);
     });
   }, CAMPAIGN_SCAN_INTERVAL_MS);
+}
+
+function startTaobaoBindGuardScheduler() {
+  const status = taobaoBindGuard.getStatus();
+  console.log(`Taobao bind guard: enabled=${Boolean(status.settings?.enabled)}, cooldown=${status.settings?.cooldownMinutes || 60}m`);
+  setTimeout(() => {
+    taobaoBindGuard.sampleOrderPrefixes("startup").catch(() => {});
+    taobaoBindGuard.scanRecentContacts("startup").catch(() => {});
+  }, 20000);
+  setInterval(() => {
+    taobaoBindGuard.scanRecentContacts("timer").catch(() => {});
+  }, 35000);
+  setInterval(() => {
+    taobaoBindGuard.sampleOrderPrefixes("timer").catch(() => {});
+  }, 4 * 60 * 60 * 1000);
 }
 
 server.listen(PORT, () => {
@@ -5422,6 +6418,8 @@ server.listen(PORT, () => {
   console.log(`Proxy target: ${DEFAULT_API_BASE}`);
   startDatabaseGuard();
   startCampaignSkillScanner();
+  startTaobaoBindGuardScheduler();
+  alimamaBridge.startKeepAliveScheduler();
 });
 
 // 全局兜底：单个请求 handler 里未捕获的异常/拒绝不应该打崩整个服务，
@@ -5435,9 +6433,11 @@ process.on("unhandledRejection", (reason) => {
 });
 
 process.on("SIGINT", () => {
+  alimamaBridge.stopKeepAliveScheduler();
   stopSignalRHubConnections().finally(() => process.exit(0));
 });
 
 process.on("SIGTERM", () => {
+  alimamaBridge.stopKeepAliveScheduler();
   stopSignalRHubConnections().finally(() => process.exit(0));
 });

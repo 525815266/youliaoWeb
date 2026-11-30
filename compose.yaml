@@ -10,6 +10,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: "5177"
+      TZ: Asia/Shanghai
       YOUCHAT_API_BASE: ${YOUCHAT_API_BASE:-http://host.docker.internal:18080/api}
       YOUCHAT_BROWSER_API_BASE: ${YOUCHAT_BROWSER_API_BASE:-http://192.168.9.83:18080/api}
       YOUCHAT_AI_BASE: ${YOUCHAT_AI_BASE:-}

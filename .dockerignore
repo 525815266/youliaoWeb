@@ -9,6 +9,8 @@ patches
 reports
 logs
 deploy-dist
+desktop
+alimama-helper
 config
 data
 *.log
