@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>自定义登录地址 - 悠聊客服工作台</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f6fb;
+      --card: #ffffff;
+      --border: #dfe5f0;
+      --text: #111827;
+      --muted: #64748b;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+      --primary-soft: #eef2ff;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --ok: #059669;
+      --ok-soft: #ecfdf5;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      padding: 18px 20px 16px;
+      gap: 14px;
+    }
+    .header h1 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .current-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .current-bar .tag {
+      flex: 0 0 auto;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--ok-soft);
+      color: var(--ok);
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .current-bar code {
+      flex: 1 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: Consolas, monospace;
+      color: var(--text);
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .server-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 168px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .server-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .server-item.is-active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+    .server-meta {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .server-label {
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .server-url {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+    .server-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 0 auto;
+    }
+    .mini-btn {
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--text);
+      border-radius: 7px;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .mini-btn:hover { border-color: var(--primary); color: var(--primary); }
+    .mini-btn.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+    .mini-btn.primary:hover { background: var(--primary-hover); color: #ffffff; }
+    .mini-btn.danger:hover {
+      border-color: var(--danger);
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+    .form-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .field input {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+    .field input:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+    }
+    .error-msg {
+      min-height: 16px;
+      font-size: 12px;
+      color: var(--danger);
+    }
+    .footer {
+      margin-top: auto;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--text);
+      border-radius: 9px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .btn:hover { border-color: #cbd5e1; background: #f8fafc; }
+    .btn.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+    .btn.primary:hover { background: var(--primary-hover); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <h1>切换 / 自定义工作台地址</h1>
+      <p>默认连接第一套节点（IPv4 域名），也可输入第二套或任意公网/局域网工作台地址。</p>
+    </div>
+
+    <div class="current-bar">
+      <span class="tag">当前节点</span>
+      <code id="currentUrl">加载中...</code>
+    </div>
+
+    <div>
+      <div class="section-title">内置与已保存节点</div>
+      <div id="serverList" class="server-list"></div>
+    </div>
+
+    <form id="customForm" class="form-card">
+      <div class="field">
+        <label for="urlInput">自定义工作台 / 登录接口地址</label>
+        <input id="urlInput" type="text" autocomplete="off" placeholder="例如：https://yzkf.444s.cn:8001 或 自定义域名:端口" />
+      </div>
+      <div class="field">
+        <label for="labelInput">备注名称（可选）</label>
+        <input id="labelInput" type="text" autocomplete="off" placeholder="例如：第二套 / 备用节点" />
+      </div>
+      <div id="errorMsg" class="error-msg"></div>
+      <div class="footer">
+        <button id="cancelBtn" class="btn" type="button">取消</button>
+        <button id="newWindowBtn" class="btn" type="button">新窗口打开</button>
+        <button id="saveBtn" class="btn primary" type="submit">保存并连接</button>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    const currentUrlEl = document.getElementById("currentUrl");
+    const serverListEl = document.getElementById("serverList");
+    const urlInput = document.getElementById("urlInput");
+    const labelInput = document.getElementById("labelInput");
+    const errorMsg = document.getElementById("errorMsg");
+    const customForm = document.getElementById("customForm");
+    const newWindowBtn = document.getElementById("newWindowBtn");
+    const cancelBtn = document.getElementById("cancelBtn");
+
+    function createActionButton(text, className, onClick) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = className;
+      btn.textContent = text;
+      btn.addEventListener("click", onClick);
+      return btn;
+    }
+
+    async function refreshState() {
+      const data = await window.ServerConfigBridge.getState();
+      currentUrlEl.textContent = data.serverUrl || "-";
+      const builtins = (data.builtinServers || []).map((item) => ({ ...item, builtin: true }));
+      const customs = (data.customServers || []).map((item) => ({ ...item, builtin: false }));
+      const all = [...builtins, ...customs];
+
+      serverListEl.textContent = "";
+      all.forEach((srv) => {
+        const row = document.createElement("div");
+        row.className = `server-item${data.serverUrl === srv.url ? " is-active" : ""}`;
+
+        const meta = document.createElement("div");
+        meta.className = "server-meta";
+        const label = document.createElement("div");
+        label.className = "server-label";
+        label.textContent = srv.label || srv.url;
+        const url = document.createElement("div");
+        url.className = "server-url";
+        url.textContent = srv.url;
+        meta.appendChild(label);
+        meta.appendChild(url);
+
+        const actions = document.createElement("div");
+        actions.className = "server-actions";
+        actions.appendChild(createActionButton(
+          data.serverUrl === srv.url ? "当前" : "连接",
+          data.serverUrl === srv.url ? "mini-btn primary" : "mini-btn",
+          async () => {
+            await window.ServerConfigBridge.selectServer(srv.url);
+            window.ServerConfigBridge.close();
+          }
+        ));
+        actions.appendChild(createActionButton("新窗口", "mini-btn", async () => {
+          await window.ServerConfigBridge.openInNewWindow({ url: srv.url, label: srv.label });
+          window.ServerConfigBridge.close();
+        }));
+        if (!srv.builtin) {
+          actions.appendChild(createActionButton("删除", "mini-btn danger", async () => {
+            await window.ServerConfigBridge.removeCustomServer(srv.url);
+            await refreshState();
+          }));
+        }
+
+        row.appendChild(meta);
+        row.appendChild(actions);
+        serverListEl.appendChild(row);
+      });
+    }
+
+    async function submitCustom(openInNewWindow) {
+      errorMsg.textContent = "";
+      const url = urlInput.value.trim();
+      const label = labelInput.value.trim();
+      if (!url) {
+        errorMsg.textContent = "请输入自定义工作台地址。";
+        urlInput.focus();
+        return;
+      }
+      const res = openInNewWindow
+        ? await window.ServerConfigBridge.openInNewWindow({ url, label })
+        : await window.ServerConfigBridge.saveAndConnect({ url, label });
+      if (!res?.ok) {
+        errorMsg.textContent = res?.error || "地址格式无效，请检查后重试。";
+        urlInput.focus();
+      }
+    }
+
+    customForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitCustom(false);
+    });
+    newWindowBtn.addEventListener("click", () => submitCustom(true));
+    cancelBtn.addEventListener("click", () => window.ServerConfigBridge.close());
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") window.ServerConfigBridge.close();
+    });
+
+    refreshState().then(() => urlInput.focus());
+  </script>
+</body>
+</html>

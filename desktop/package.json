@@ -1,0 +1,52 @@
+{
+  "name": "youchat-desktop",
+  "version": "2.0.0",
+  "description": "悠聊客服工作台 Windows 桌面端 (Electron)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "build:win": "electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.youchat.workbench",
+    "productName": "悠聊客服工作台",
+    "directories": {
+      "output": "dist"
+    },
+    "asarUnpack": [
+      "assets/**/*"
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "capture-preload.js",
+      "capture-overlay.html",
+      "server-config-preload.js",
+      "server-config.html",
+      "assets/**/*"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
