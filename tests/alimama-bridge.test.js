@@ -981,3 +981,95 @@ test("multi-platform order sampling, length+prefix gating, invalid-order veto, m
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("taobao-bind-guard resolves Taobao 3316* vs Meituan 3301* hierarchical conflict, preserves stratified buckets, and redacts standalone 联盟", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "guard-3316-3301-"));
+  const configFile = path.join(tmpDir, "guard.json");
+  const clockMs = new Date("2026-11-30T13:19:33+08:00").getTime();
+
+  const sentMessages = [];
+  const guard = createTaobaoBindGuard({
+    configFile,
+    now: () => new Date(clockMs),
+    imageSendDelayMs: 0,
+    fetchYouChatOrders: async () => [],
+    alimamaBridge: {
+      async queryOrders({ orderNos }) {
+        return {
+          success: true,
+          queriedOrderNos: orderNos,
+          orders: [],
+          summary: {
+            totalLines: 1,
+            diagnosedCount: 1,
+            lines: [{ orderNo: orderNos[0], state: "lost_reason", mark: "×", reason: "因最后点击归因在直播侧，故联盟不予结算佣金" }]
+          }
+        };
+      },
+      async renderCertCard({ targetOrderNo }) {
+        return { success: true, dataUrl: "data:image/jpeg;base64,/9j/4AAQ", model: { orderNo: targetOrderNo } };
+      }
+    },
+    uploadChatImage: async (_cid, fileName) => `https://qiniu.yunsert.com/${fileName}`,
+    sendChatMessage: async (msg) => {
+      sentMessages.push(msg);
+      return { success: true };
+    }
+  });
+
+  // 1. Feed 10 Taobao 3316* orders followed by a massive burst of 200 Taobao 5127* orders
+  guard.recordObservedOrders("taobao", Array.from({ length: 10 }, (_, i) => `33166090580410088${String(i).padStart(2, "0")}`));
+  guard.recordObservedOrders("taobao", Array.from({ length: 200 }, (_, i) => `5127895008008072${String(i).padStart(3, "0")}`));
+
+  // 2. Feed real Meituan 3301* orders (which collide at 2 digits "19:33" with Taobao 3316*)
+  guard.recordObservedOrders("meituan", [
+    "3301677263634632973",
+    "3301680062935323547",
+    "3301680382024907409",
+    "3301681013634632973"
+  ]);
+
+  const status = guard.getStatus();
+  assert.ok(status.prefixProfile.taobao.lenPrefix3.includes("19:331"), "Stratified retention must keep Taobao 19:331 despite 5127* burst");
+  assert.ok(status.prefixProfile.taobao.lenPrefix2.includes("19:33"), "Taobao 19:33 must remain protected by 19:331 sub-shard");
+  assert.ok(status.prefixProfile.meituan.lenPrefix3.includes("19:330"));
+
+  // Verify classification even without prior 331* history vs with stratified history
+  const tb3316 = guard.classifyCandidateOrder("3316609058041008869");
+  assert.equal(tb3316.isTaobao, true);
+  assert.equal(tb3316.platformKey, "taobao");
+
+  const mt3301 = guard.classifyCandidateOrder("3301677263634632973");
+  assert.equal(mt3301.isTaobao, false);
+  assert.equal(mt3301.platformKey, "meituan");
+
+  // Exact 兔小姐 trigger replays cleanly -> queries Alimama & sends card + sanitized reply (zero standalone "联盟")
+  const res = await guard.inspectContactMessages(
+    { id: "5765", nickName: "兔小姐", userName: "wx_tu", accountId: "2" },
+    [
+      { msgId: "t1", direction: "incoming", msgSource: "0", content: "3316609058041008869", sortTime: clockMs - 5 * 60000 },
+      { msgId: "t2", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(res.results[0].handled, true);
+  assert.equal(res.results[0].status, "sent");
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[0].content.includes("联盟"), false);
+  assert.equal(sentMessages[0].content.includes("平台不予结算佣金"), true);
+
+  // Also test protocol distillShortReason directly for standalone 联盟
+  assert.equal(
+    protocol.distillShortReason("经核实，该订单为淘宝直播间成交订单，因最后点击归因在直播侧，故联盟不予结算佣金"),
+    "经核实，该订单为淘宝直播间成交订单，因最后点击归因在直播侧，故平台不予结算佣金"
+  );
+
+  // Edge case: even if live Taobao cache has ONLY 5127* (0 live 331* entries), baseline 19:331 still protects Taobao 3316* from Meituan 3301*
+  const coldConfigFile = path.join(tmpDir, "guard-cold.json");
+  const coldGuard = createTaobaoBindGuard({ configFile: coldConfigFile, now: () => new Date(clockMs) });
+  coldGuard.recordObservedOrders("taobao", Array.from({ length: 15 }, (_, i) => `5127895008008072${String(i).padStart(3, "0")}`));
+  coldGuard.recordObservedOrders("meituan", ["3301677263634632973", "3301680062935323547", "3301680382024907409", "3301681013634632973"]);
+  assert.equal(coldGuard.classifyCandidateOrder("3316609058041008869").isTaobao, true);
+  assert.equal(coldGuard.classifyCandidateOrder("3301677263634632973").platformKey, "meituan");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

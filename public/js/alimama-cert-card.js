@@ -60,7 +60,8 @@
     text = text
       .replace(/\*?本工具查询仅供参考[\s\S]*$/g, "")
       .replace(/\*\*([^*]+)\*\*/g, "$1")
-      .replace(/淘宝联盟/g, "淘宝");
+      .replace(/淘宝联盟/g, "淘宝")
+      .replace(/联盟/g, "平台");
 
     // Remove "媒体memberId：1756640198；" and common OCR/variant spellings
     text = text.replace(

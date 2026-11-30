@@ -227,6 +227,7 @@
       const prefix2 = new Set(Array.isArray(entry.prefix2) ? entry.prefix2.map(String) : []);
       const lenPrefix2 = new Set(Array.isArray(entry.lenPrefix2) ? entry.lenPrefix2.map(String) : []);
       const lenPrefix3 = new Set(Array.isArray(entry.lenPrefix3) ? entry.lenPrefix3.map(String) : []);
+      const lenPrefix4 = new Set(Array.isArray(entry.lenPrefix4) ? entry.lenPrefix4.map(String) : []);
       const rawLengths = Array.isArray(entry.validLengths)
         ? entry.validLengths
         : (Array.isArray(entry.lengths) ? entry.lengths : []);
@@ -235,8 +236,8 @@
       );
       const hasHyphen = typeof entry.hasHyphen === "boolean" ? entry.hasHyphen : null;
       const sampledCount = Math.max(0, Number(entry.sampledCount || 0) || 0);
-      if (prefix3.size || prefix2.size || lenPrefix2.size || lenPrefix3.size || validLengths.size || hasHyphen !== null) {
-        platforms[key] = { prefix3, prefix2, lenPrefix2, lenPrefix3, validLengths, hasHyphen, sampledCount };
+      if (prefix3.size || prefix2.size || lenPrefix2.size || lenPrefix3.size || lenPrefix4.size || validLengths.size || hasHyphen !== null) {
+        platforms[key] = { prefix3, prefix2, lenPrefix2, lenPrefix3, lenPrefix4, validLengths, hasHyphen, sampledCount };
       }
     }
     return Object.keys(platforms).length ? platforms : null;
@@ -256,6 +257,7 @@
         prefix2: [...v.prefix2],
         lenPrefix2: [...v.lenPrefix2],
         lenPrefix3: [...v.lenPrefix3],
+        lenPrefix4: [...v.lenPrefix4],
         validLengths: [...v.validLengths],
         hasHyphen: v.hasHyphen,
         sampledCount: v.sampledCount
@@ -304,6 +306,10 @@
     } else if (/^8[01]\d{17,18}$/.test(clean)) {
       scores.eleme += 52;
       scores.taobao += 18;
+    } else if (/^(?:330[01]|340[01]|1100)\d{15}$/.test(clean)) {
+      // Meituan 19-digit prefixes (3301*, 3401*, 1100*), distinct from Taobao 331*
+      scores.meituan += 76;
+      scores.taobao += 16;
     } else if (/^(?:[23]\d{17,18}|4[0-7]\d{17})$/.test(clean)) {
       scores.taobao += 72;
       scores.douyin += 14;
@@ -362,8 +368,15 @@
       const len = clean.length;
       const p2 = clean.slice(0, 2);
       const p3 = clean.slice(0, 3);
+      const p4 = clean.slice(0, 4);
       const lp2 = `${len}:${p2}`;
       const lp3 = `${len}:${p3}`;
+      const lp4 = `${len}:${p4}`;
+      const anyFineMatch = Object.values(learnedOrderPrefixes).some((rule) => (
+        (rule.hasHyphen === null || rule.hasHyphen === hasHyphen)
+        && (rule.validLengths.size === 0 || rule.validLengths.has(len))
+        && (rule.lenPrefix4.has(lp4) || rule.lenPrefix3.has(lp3) || rule.prefix3.has(lp3))
+      ));
       for (const [key, rule] of Object.entries(learnedOrderPrefixes)) {
         if (rule.hasHyphen !== null && rule.hasHyphen !== hasHyphen) {
           scores[key] -= 65;
@@ -373,10 +386,11 @@
           scores[key] -= 55;
           continue;
         }
-        if (rule.lenPrefix3.has(lp3) || rule.prefix3.has(lp3)) scores[key] += 95;
-        else if (rule.lenPrefix2.has(lp2)) scores[key] += 75;
+        if (rule.lenPrefix4.has(lp4)) scores[key] += 105;
+        else if (rule.lenPrefix3.has(lp3) || rule.prefix3.has(lp3)) scores[key] += 95;
+        else if (rule.lenPrefix2.has(lp2)) scores[key] += anyFineMatch ? 25 : 75;
         else if (rule.prefix3.has(p3)) scores[key] += 55;
-        else if (rule.prefix2.has(p2)) scores[key] += 35;
+        else if (rule.prefix2.has(p2)) scores[key] += anyFineMatch ? 12 : 35;
       }
     }
 

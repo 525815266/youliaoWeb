@@ -242,6 +242,7 @@
       .replace(/\*?本工具查询仅供参考[\s\S]*$/g, "")
       .replace(/\s*\+\s*\*\*诊断完毕\*\*[\s\S]*$/g, "")
       .replace(/淘宝联盟/g, "淘宝")
+      .replace(/联盟/g, "平台")
       .replace(/媒体\s*member\s*[I1l]d\s*[：:]\s*[A-Za-z0-9_*-]+\s*[；;，,]?\s*/gi, "")
       .replace(/(?:member\s*[I1l]d|pubId|媒体\s*ID|推广者\s*ID|媒体编号)\s*[：:]\s*[A-Za-z0-9_*-]+\s*[；;，,]?\s*/gi, "")
       .replace(/[；;]\s*[；;]+/g, "；")
