@@ -18,7 +18,7 @@ const { createOperatorBridge } = require("./lib/operator-bridge");
 const { createAlimamaBridge } = require("./lib/alimama-bridge");
 const { renderCertCardInNode } = require("./lib/cert-card-node-renderer");
 const { createTaobaoBindGuard } = require("./lib/taobao-bind-guard");
-const { uploadOssWithFailover } = require("./lib/oss-uploader");
+const { uploadOssWithFailover, toWeChatCompatibleOssUrl, warmUpOssPublicUrl } = require("./lib/oss-uploader");
 const sessionHub = createSessionHub();
 const contactPager = createContactPager({
   fetchPage: async (params, { base, authorization }) => {
@@ -157,10 +157,13 @@ const taobaoBindGuard = createTaobaoBindGuard({
   ),
   sendChatMessage: async ({ contactId, accountId, content, contentType }) => {
     const resolvedAccountId = await resolveGuardAccountId(contactId, accountId);
+    const outgoingContent = (Number(contentType) === 1 || Number(contentType) === 4)
+      ? toWeChatCompatibleOssUrl(content)
+      : content;
     return postYouChatGuardApi("/ChatContent/SendMsg", {
       contactId,
       accountId: resolvedAccountId,
-      content,
+      content: outgoingContent,
       contentType
     });
   },
@@ -1194,20 +1197,7 @@ async function resolveGuardAccountId(contactId, hintAccountId = "", apiBase = DE
 }
 
 async function warmUpUploadedImageUrl(url) {
-  if (!/^https?:\/\//i.test(String(url || ""))) return false;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const res = await fetchWithTimeout(url, { method: "GET" }, 10000, "Qiniu CDN warmup");
-      await res.arrayBuffer().catch(() => {});
-      if (res.ok) return true;
-    } catch {
-      // Retry once after short delay for Qiniu bucket-to-edge sync.
-    }
-    if (attempt === 0) {
-      await new Promise((r) => setTimeout(r, 500));
-    }
-  }
-  return false;
+  return warmUpOssPublicUrl(url);
 }
 
 async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, apiBase = DEFAULT_API_BASE) {
@@ -1235,10 +1225,10 @@ async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer
       : null
   });
   if (!uploadResult.ok) throw new Error(describeOssUploadFailure(uploadResult.status, uploadResult.text));
-  const url = extractUploadedUrl(parseMaybeJson(uploadResult.text), publicHost, objectKey);
-  if (!url) throw new Error("图片上传完成但未生成外网地址");
-  await warmUpUploadedImageUrl(url);
-  return url;
+  const rawUrl = extractUploadedUrl(parseMaybeJson(uploadResult.text), publicHost, objectKey);
+  if (!rawUrl) throw new Error("图片上传完成但未生成外网地址");
+  await warmUpUploadedImageUrl(rawUrl);
+  return toWeChatCompatibleOssUrl(rawUrl);
 }
 
 async function ensureCampaignGuideUploaded(state, contactId, apiBase = DEFAULT_API_BASE) {
@@ -4033,7 +4023,13 @@ async function handleOssUpload(req, res) {
     const text = String(upstream.text || "");
     const usedEndpoint = upstream.endpoint || endpoint;
     const parsed = parseMaybeJson(text);
-    const url = extractUploadedUrl(parsed, publicHost, objectKey);
+    const rawUrl = extractUploadedUrl(parsed, publicHost, objectKey);
+    let warmed = false;
+    if (upstream.ok && rawUrl) {
+      stage = "warmup_cdn";
+      warmed = await warmUpUploadedImageUrl(rawUrl);
+    }
+    const url = toWeChatCompatibleOssUrl(rawUrl);
 
     captureApi({
       at: new Date().toISOString(),
@@ -4046,6 +4042,8 @@ async function handleOssUpload(req, res) {
         contentType,
         bytes: buffer.length,
         objectKey,
+        warmed,
+        url,
         attempts: upstream.attempts || [],
         config: summarizeUploadConfig(config)
       }),
@@ -4059,6 +4057,8 @@ async function handleOssUpload(req, res) {
       message: upstream.ok ? "" : describeOssUploadFailure(upstream.status, text),
       retryable: upstream.ok ? false : (upstream.retryable ?? (upstream.status >= 500 || upstream.status === 408 || upstream.status === 429)),
       url,
+      httpsUrl: rawUrl,
+      warmed,
       objectKey,
       bytes: buffer.length,
       elapsedMs: Date.now() - startedAt,

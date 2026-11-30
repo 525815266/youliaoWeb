@@ -269,3 +269,40 @@ test("oss-uploader uses fresh sockets, fails over from stalled Qiniu endpoint, f
   assert.equal(res614.ok, true);
   assert.equal(res614.status, 200);
 });
+
+test("toWeChatCompatibleOssUrl converts qiniu.yunsert.com HTTPS to HTTP and warmUpOssPublicUrl retries until edge ready", async (t) => {
+  const http = require("node:http");
+  const { toWeChatCompatibleOssUrl, warmUpOssPublicUrl } = require("../lib/oss-uploader");
+
+  assert.equal(
+    toWeChatCompatibleOssUrl("https://qiniu.yunsert.com/bd1a0730.jpg"),
+    "http://qiniu.yunsert.com/bd1a0730.jpg"
+  );
+  assert.equal(
+    toWeChatCompatibleOssUrl("https://other-cdn.example.com/a.jpg"),
+    "https://other-cdn.example.com/a.jpg"
+  );
+
+  let hits = 0;
+  const edge = http.createServer((req, res) => {
+    hits += 1;
+    if (hits === 1) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end('{"error":"not synced yet"}');
+      return;
+    }
+    res.writeHead(206, { "Content-Type": "image/jpeg" });
+    res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  });
+  await new Promise((resolve) => edge.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => edge.close(resolve)));
+
+  const port = edge.address().port;
+  const ok = await warmUpOssPublicUrl(`http://127.0.0.1:${port}/test.jpg`, {
+    retryDelaysMs: [20, 40],
+    settleDelayMs: 0,
+    timeoutMs: 1000
+  });
+  assert.equal(ok, true);
+  assert.equal(hits, 2);
+});

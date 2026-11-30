@@ -8752,20 +8752,25 @@ async function sendText() {
         image.uploadUrl = imageUrl;
         imageUrlMap.set(image.id, imageUrl);
       }
+      let sentBlockCount = 0;
       for (const block of blocks) {
         if (block.type === "text" && block.content.trim()) {
+          if (sentBlockCount > 0) await delay(350);
           setSendingStage("正在提交文字消息...");
           await sendChatContent({ content: block.content.trim(), contentType: 0 });
           textSubmitted = true;
+          sentBlockCount += 1;
         } else if (block.type === "image") {
           const imageUrl = imageUrlMap.get(block.imageId);
           if (imageUrl) {
+            if (sentBlockCount > 0) await delay(350);
             setSendingStage("正在提交图片消息...");
             await sendChatContent({
               content: imageUrl,
               contentType: block.image.file?.type === "image/gif" ? 4 : 1
             });
             submittedImageIds.add(block.imageId);
+            sentBlockCount += 1;
           }
         }
       }
@@ -8836,12 +8841,21 @@ function resolveManualReplySkillTarget(latest = getLatestActionableInboundMessag
   return buildSkillSuggestion();
 }
 
+function toWeChatSendImageUrl(url) {
+  const raw = normalizeImageUrl(url).trim();
+  if (!raw) return "";
+  return raw.replace(/^https:\/\/(qiniu\.yunsert\.com)(\/.*)$/i, "http://$1$2");
+}
+
 async function sendChatContent({ content, contentType = 0 }) {
   const contactId = getContactId(state.activeContact);
-  if (!contactId || !content) throw new Error("缺少会话或消息内容");
+  const outgoingContent = (contentType === 1 || contentType === 4)
+    ? toWeChatSendImageUrl(content)
+    : content;
+  if (!contactId || !outgoingContent) throw new Error("缺少会话或消息内容");
   const res = await api("/ChatContent/SendMsg", {
     contactId,
-    content,
+    content: outgoingContent,
     accountId: getAccountId(state.activeContact),
     contentType
   });
@@ -9121,7 +9135,7 @@ async function prepareImageForUpload(file) {
   if (file.optimizedUploadFile) return file.optimizedUploadFile;
   const type = String(file.type || "").toLowerCase();
   if (type.includes("gif") || type.includes("svg")) return file;
-  if (file.size && file.size <= MAX_UPLOAD_IMAGE_BYTES && !type.includes("png")) return file;
+  const isJpeg = type.includes("jpeg") || type.includes("jpg");
 
   let bitmap = null;
   try {
@@ -9134,12 +9148,17 @@ async function prepareImageForUpload(file) {
   const width = bitmap.width || 0;
   const height = bitmap.height || 0;
   const maxEdge = Math.max(width, height);
-  if (!width || !height || (maxEdge <= MAX_UPLOAD_IMAGE_EDGE && file.size <= MAX_UPLOAD_IMAGE_BYTES)) {
+  const targetMaxEdge = Math.min(MAX_UPLOAD_IMAGE_EDGE, 1440);
+  if (!width || !height) {
+    bitmap.close?.();
+    return file;
+  }
+  if (isJpeg && maxEdge <= targetMaxEdge && file.size <= MAX_UPLOAD_IMAGE_BYTES) {
     bitmap.close?.();
     return file;
   }
 
-  const scale = Math.min(1, MAX_UPLOAD_IMAGE_EDGE / maxEdge);
+  const scale = Math.min(1, targetMaxEdge / maxEdge);
   let targetWidth = Math.max(1, Math.round(width * scale));
   let targetHeight = Math.max(1, Math.round(height * scale));
   const canvas = document.createElement("canvas");
@@ -9176,7 +9195,9 @@ async function prepareImageForUpload(file) {
   }
   bitmap.close?.();
 
-  if (!bestBlob || bestBlob.size >= file.size) return file;
+  if (!bestBlob || (isJpeg && bestBlob.size >= file.size) || (!isJpeg && bestBlob.size > MAX_UPLOAD_IMAGE_BYTES && bestBlob.size >= file.size)) {
+    return file;
+  }
   const optimized = new File([bestBlob], replaceImageExtension(file.name || "image.png", ".jpg"), {
     type: "image/jpeg",
     lastModified: Date.now()
@@ -15128,7 +15149,7 @@ function renderOrderFilters() {
           <input data-order-keyword value="${escapeAttr(state.orderKeyword)}" placeholder="${state.orderAbnormalOnly ? "筛选异常订单号/商品名" : "请输入订单编号"}" />
           <button type="button" class="icon-search-button" data-action="search-order" title="搜索订单" aria-label="搜索订单">${uiIcon("search")}</button>
         </div>
-        <button class="mini-action ghost" type="button" data-action="search-alimama-order" title="跨全部淘宝联盟账号并发直查当前单号（空输入时拉取近7天联盟订单）" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "联盟查单中..." : "查联盟"}</button>
+        <button class="mini-action alimama-trigger" type="button" data-action="search-alimama-order" title="跨全部淘宝联盟账号并发直查当前单号（空输入时拉取近7天联盟订单）" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "联盟查单中..." : "查联盟"}</button>
         <label class="rebate-toggle">
           <span>隐藏返利</span>
           <input type="checkbox" data-action="toggle-rebate" ${state.hideRebate ? "checked" : ""} />
@@ -15151,12 +15172,14 @@ function renderOrderLookupNotice() {
     const noticeOrderNo = String(notice.orderNo || "").trim();
     blocks.push(`
       <div class="order-lookup-notice${toneClass}">
-        <span>${escapeHtml(notice.text)}</span>
+        <div class="order-lookup-notice-top">
+          <span class="order-lookup-notice-text">${escapeHtml(notice.text)}</span>
+          <button class="mini-action outline icon-mini-action" type="button" data-action="dismiss-order-notice" title="关闭提示" aria-label="关闭提示">×</button>
+        </div>
         <div class="order-lookup-notice-actions">
-          ${noticeOrderNo ? `<button class="mini-action" type="button" data-action="lookup-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "查联盟中..." : "跨联盟查单"}</button>` : ""}
-          ${noticeOrderNo ? `<button class="mini-action ghost" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>${state.alimamaDiagnoseLoading ? "诊断中..." : "官方丢单诊断"}</button>` : ""}
+          ${noticeOrderNo ? `<button class="mini-action outline" type="button" data-action="lookup-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaLookupLoading ? "disabled" : ""}>${state.alimamaLookupLoading ? "查联盟中..." : "跨联盟查单"}</button>` : ""}
+          ${noticeOrderNo ? `<button class="mini-action outline" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(noticeOrderNo)}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>${state.alimamaDiagnoseLoading ? "诊断中..." : "官方丢单诊断"}</button>` : ""}
           ${notice.canAiAnalyze ? `<button class="mini-action primary" type="button" data-action="ai-analyze-order" ${aiLoading ? "disabled" : ""}>${aiLoading ? "AI分析中..." : "AI识单分析"}</button>` : ""}
-          <button class="mini-action ghost" type="button" data-action="dismiss-order-notice" title="关闭提示">×</button>
         </div>
       </div>
     `);
@@ -15170,15 +15193,18 @@ function renderOrderLookupNotice() {
     const hasLostLines = Boolean(summary?.diagnosedCount || summary?.noRelationCount || summary?.invalidCount);
     blocks.push(`
       <div class="alimama-lookup-card">
-        <div class="order-ai-analysis-head">
-          <strong>淘宝联盟多号直查 · 命中 ${orders.length} 条</strong>
-          <div class="order-lookup-notice-actions">
-            ${hasLostLines ? `<button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="lookup">插入核验图</button>` : ""}
-            ${hasLostLines ? `<button class="mini-action ghost" type="button" data-action="preview-alimama-cert" data-cert-source="lookup">预览核验图</button>` : ""}
-            ${summary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="lookup-plain">填入纯摘要</button>` : ""}
-            ${alimamaLookup.queriedOrderNos?.[0] ? `<button class="mini-action ghost" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(alimamaLookup.queriedOrderNos[0])}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>丢单/无补贴诊断</button>` : ""}
-            <button class="mini-action ghost" type="button" data-action="dismiss-alimama-results">收起</button>
+        <div class="alimama-card-head">
+          <div class="alimama-card-title">
+            <strong>淘宝联盟多号直查</strong>
+            <span class="alimama-count-pill ${orders.length > 0 ? "is-hit" : ""}">命中 ${orders.length} 条</span>
           </div>
+          <button class="mini-action outline" type="button" data-action="dismiss-alimama-results">收起</button>
+        </div>
+        <div class="alimama-card-toolbar">
+          ${hasLostLines ? `<button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="lookup">插入核验图</button>` : ""}
+          ${hasLostLines ? `<button class="mini-action outline" type="button" data-action="preview-alimama-cert" data-cert-source="lookup">预览核验图</button>` : ""}
+          ${summary?.plainText ? `<button class="mini-action outline" type="button" data-action="fill-alimama-reply" data-summary-mode="lookup-plain">填入纯摘要</button>` : ""}
+          ${alimamaLookup.queriedOrderNos?.[0] ? `<button class="mini-action outline" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(alimamaLookup.queriedOrderNos[0])}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>丢单/无补贴诊断</button>` : ""}
         </div>
         ${summaryLines.length ? `
           <div class="alimama-summary-lines">
@@ -15187,11 +15213,13 @@ function renderOrderLookupNotice() {
               const canCertLine = line.state !== "found";
               return `
                 <div class="alimama-summary-line ${cls}">
-                  <span>${escapeHtml(line.plainLine)}</span>
-                  <div class="order-lookup-notice-actions">
-                    ${line.accountLabel ? `<span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>` : ""}
-                    ${canCertLine ? `<button class="mini-action ghost" type="button" data-action="insert-alimama-cert" data-cert-source="lookup" data-order-no="${escapeAttr(line.orderNo)}">核验图</button>` : ""}
-                  </div>
+                  <div class="alimama-summary-text">${escapeHtml(line.plainLine)}</div>
+                  ${(line.accountLabel || canCertLine) ? `
+                    <div class="alimama-summary-foot">
+                      ${line.accountLabel ? `<span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>` : `<span></span>`}
+                      ${canCertLine ? `<button class="mini-action outline" type="button" data-action="insert-alimama-cert" data-cert-source="lookup" data-order-no="${escapeAttr(line.orderNo)}">插入核验图</button>` : ""}
+                    </div>
+                  ` : ""}
                 </div>
               `;
             }).join("")}
@@ -15209,7 +15237,7 @@ function renderOrderLookupNotice() {
             <div class="alimama-hit-title">${escapeHtml(o.title || "无商品标题")}</div>
             <div class="alimama-hit-meta">实付 ¥${Number(o.amount || 0).toFixed(2)} · 预估佣金 ¥${Number(o.income || 0).toFixed(2)} (${Number(o.commissionRate || 0)}%) · 补贴 ¥${Number(o.subsidyFee || 0).toFixed(2)}${o.siteName ? ` · 推广位 ${escapeHtml(o.siteName)}/${escapeHtml(o.adzoneName || "")}` : ""}</div>
           </div>
-        `).join("") : (!summaryLines.length ? `<div class="muted">所有在线联盟账号均未检索到该订单，可点击右上角“丢单/无补贴诊断”向淘宝联盟官方助手核实。</div>` : "")}
+        `).join("") : (!summaryLines.length ? `<div class="muted">所有在线联盟账号均未检索到该订单，可点击上方“丢单/无补贴诊断”向淘宝联盟官方助手核实。</div>` : "")}
       </div>
     `);
   }
@@ -15220,21 +15248,28 @@ function renderOrderLookupNotice() {
     const diagLines = Array.isArray(diagSummary?.lines) ? diagSummary.lines : [];
     blocks.push(`
       <div class="alimama-lookup-card">
-        <div class="order-ai-analysis-head">
-          <strong>联盟官方查单助手诊断 · ${escapeHtml(alimamaDiag.orderNo || "")}</strong>
-          <div class="order-lookup-notice-actions">
-            <button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="diag">插入核验图</button>
-            <button class="mini-action ghost" type="button" data-action="preview-alimama-cert" data-cert-source="diag">预览核验图</button>
-            ${diagSummary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="diag-plain">填入纯摘要</button>` : ""}
-            <button class="mini-action ghost" type="button" data-action="dismiss-alimama-results">收起</button>
+        <div class="alimama-card-head">
+          <div class="alimama-card-title">
+            <strong>官方查单助手诊断</strong>
           </div>
+          <button class="mini-action outline" type="button" data-action="dismiss-alimama-results">收起</button>
+        </div>
+        ${alimamaDiag.orderNo ? `<div class="alimama-card-sub">单号：${escapeHtml(alimamaDiag.orderNo)}</div>` : ""}
+        <div class="alimama-card-toolbar">
+          <button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="diag">插入核验图</button>
+          <button class="mini-action outline" type="button" data-action="preview-alimama-cert" data-cert-source="diag">预览核验图</button>
+          ${diagSummary?.plainText ? `<button class="mini-action outline" type="button" data-action="fill-alimama-reply" data-summary-mode="diag-plain">填入纯摘要</button>` : ""}
         </div>
         ${diagLines.length ? `
           <div class="alimama-summary-lines">
             ${diagLines.map((line) => `
               <div class="alimama-summary-line ${line.state === "diagnosed" ? "is-reason" : "is-empty"}">
-                <span>${escapeHtml(line.plainLine)}</span>
-                ${line.accountLabel ? `<span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>` : ""}
+                <div class="alimama-summary-text">${escapeHtml(line.plainLine)}</div>
+                ${line.accountLabel ? `
+                  <div class="alimama-summary-foot">
+                    <span class="order-platform-tag">${escapeHtml(line.accountLabel)}</span>
+                  </div>
+                ` : ""}
               </div>
             `).join("")}
           </div>
@@ -15245,7 +15280,7 @@ function renderOrderLookupNotice() {
               <span class="order-platform-tag">${escapeHtml(d.label || d.mmNick || d.accountId)}</span>
               <strong>${d.hasRelation ? "归属命中" : (d.error ? "异常" : "无推广关系")}</strong>
               <div class="order-lookup-notice-actions" style="margin-left:auto;">
-                ${!d.error && (d.conclusion || d.rawText) ? `<button class="mini-action ghost" type="button" data-action="insert-alimama-cert" data-cert-source="diag-item" data-diag-idx="${idx}">插入核验图</button>` : ""}
+                ${!d.error && (d.conclusion || d.rawText) ? `<button class="mini-action outline" type="button" data-action="insert-alimama-cert" data-cert-source="diag-item" data-diag-idx="${idx}">插入核验图</button>` : ""}
                 ${d.conclusion ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-diag-idx="${idx}">填入诊断话术</button>` : ""}
               </div>
             </div>
@@ -16598,6 +16633,9 @@ function getDisplayMediaUrl(value) {
   if (!url) return "";
   if (/^(data:|blob:)/i.test(url)) return url;
   if (/^https:\/\//i.test(url)) return url;
+  if (/^http:\/\/qiniu\.yunsert\.com\//i.test(url)) {
+    return isHttpsPage() ? url.replace(/^http:\/\//i, "https://") : url;
+  }
   if (/^http:\/\//i.test(url)) {
     return isHttpsPage() ? `/local/media-proxy?url=${encodeURIComponent(url)}` : url;
   }
