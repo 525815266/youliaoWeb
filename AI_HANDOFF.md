@@ -4,7 +4,13 @@
 
 ## Mission
 
-2026-11-30 dual-stack regression check. Read `PROJECT_MEMORY.md` section 94 for the test matrix.
+2026-11-30 Taobao multi-account lookup, Docker keep-alive, all-platform order feature sampling, and resilient OSS uploader integrated and deployed (`5177` & `5178`):
+
+- `lib/oss-uploader.js`: Fresh TCP/TLS sockets (`agent: false`, 5s handshake timeout, 15s attempt timeout) with Qiniu multi-cluster failover (`upload-z0`, `up-z0`, `up`, `upload`, `614` recovery, 4xx fast-fail) + browser fallback in `public/app.js`.
+- `lib/taobao-bind-guard.js` & `public/js/order-matcher.js`: All 8 YouChat platforms (`0,1,2,3,4,5,11,12`) sampled for order length, hyphen shape, and `lenPrefix2`/`lenPrefix3` with cross-platform disambiguation (`16:36` -> JD, `19:50` -> Douyin, `19:11` -> Meituan), preventing false Taobao classification + official `invalidOrderNo` veto & `memberId` redaction in `lib/alimama-protocol.js`.
+- `lib/alimama-bridge.js` & `lib/cert-card-node-renderer.js`: Win helper syncs cookies/UA into Docker for 9-min staggered keep-alive and Node `@napi-rs/canvas` `@2x` diagnostic cards. Keep `lib/alimama-protocol.js` synced with `alimama-helper/lib/alimama-protocol.js`, and `public/js/alimama-cert-card.js` synced with `alimama-helper/lib/alimama-cert-card.js`.
+
+Previous 2026-11-30 dual-stack regression check notes remain in `PROJECT_MEMORY.md` section 94.
 
 - Both November 29 database backups recorded `lastSuccess=false`, `lastSize=0`, and an empty error in `docker-control/backup-state.json`. The newest nonempty backup files in the accessible configured directories were dated November 7. Check backup service logs and mounts, then generate and validate fresh dumps.
 - Primary 5177 `/local/session/status` showed account 2 Connected with `ensureRejoinGroup=true`. Native form queries and `/api/Contact/GetOrderedContactList` agreed on 0 current, 0 guestbook, and 6618 history. Latest history was November 30 00:09:42 China time. The first two history pages used a stable snapshot without duplicates. Use an isolated customer message to verify live routing.

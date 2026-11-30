@@ -488,3 +488,22 @@ npm run fnos:repair:sidecars
 - 2026-06-16 修复 Docker Web 容器内访问飞牛宿主机 SignalR 的地址问题：即使浏览器传入 `http://192.168.9.83:18080/api`，服务端桥也会在容器内自动尝试 `http://host.docker.internal:18080/api`。已用真实会话 `contactId=223` 验证 `/local/signalr/consume` 返回 `resolvedApiBase=http://host.docker.internal:18080/api`，随后官方接口回查 `unRead=0`。
 - SignalR 的 WebSocket 帧如果是二进制格式，简易代理只能记录 upgrade；HTTP 接口请求会完整记录请求体和响应摘要。
 - 快捷回复、聊天记录游标、订单和流水的字段如果仍有不一致，以真实客户端抓包和 `logs/api-capture.ndjson` 为准继续补齐。
+
+## 淘宝联盟多号查单与保活助手
+
+基于 `pub.alimama.com` 真实接口链路的独立 Electron 桌面端 + 悠聊/Docker 服务端联动模块：
+
+- **启动 Windows 桌面助手**：
+  ```powershell
+  npm run alimama:helper
+  # 或
+  .\start-alimama-helper.ps1
+  ```
+- **独立网页快查与监控台**：启动悠聊 Web（本地或 Docker 容器）后访问 `/alimama-helper.html`。
+- **核心特性**：
+  - 每个淘宝联盟账号独立 `persist:alimama-<id>` 会话隔离，互不串号。
+  - 账号密码通过 Windows DPAPI (`safeStorage`) 加密保存；打开登录窗仅自动填充 `#fm-login-id` / `#fm-login-password`，滑块与短信风控完全由人工手动完成。
+  - 后台定时保活巡检（默认 10 分钟），遇到滑块或登录失效自动发送系统通知并上报至服务端。
+- **本地 HTTP API（默认 `http://127.0.0.1:18765`）与 SSE 主动上报通道（`/local/alimama/bridge/worker-stream`）**：Windows 桌面端可实时向飞牛 Docker 容器上报账号状态并**自动同步加密前后的会话 Cookie / UA**；Docker 容器内置**每 9 分钟错峰保活与 `Set-Cookie` 续期**、纯 Node 渲染的 `@napi-rs/canvas` 2x 淘宝 AI 诊断核验图（UTC+8 时间戳）以及 **全平台订单特征（长度+形态+号段）自动采样与淘宝 5 分钟丢单闭环**。
+- **OSS 多节点容灾上传**：[lib/oss-uploader.js](lib/oss-uploader.js) 针对七牛上传引入短连接（`agent: false` + 5s TLS 握手超时 + 15s 单次超时）与 `upload-z0 / up-z0 / up / upload` 多节点自动故障转移、614 幂等恢复与浏览器直传兜底，消除长期运行连接挂死导致的 60s 上传超时。
+- 悠聊客服右侧「订单」面板可直接点击「查联盟」或「联盟在线 X/Y」跨全号核实订单并一键填入解释话术。

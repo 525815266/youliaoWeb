@@ -4,6 +4,7 @@
 
 ## 目录
 
+- [2026-11-30 淘宝多号查单闭环、全平台特征采样与OSS多节点容灾](#95-2026-11-30-淘宝多号查单闭环全平台特征采样与oss多节点容灾)
 - [2026-11-30 双套近期更新回归检查](#94-2026-11-30-双套近期更新回归检查)
 - [2026-11-05 第一套离线与自动恢复暂停修复](#92-2026-11-05-第一套离线与自动恢复暂停修复)
 - [2026-11-19 第一套消息进入留言而非当前的运行排查](#93-2026-11-19-第一套消息进入留言而非当前的运行排查)
@@ -8197,3 +8198,17 @@ Chrome 用 1440 和 390 像素两种宽度打开两套登录页与话术知识�
 1. 恢复两套定时备份。11 月 29 日的任务未产出可确认的文件，状态中的错误文本为空。当前配置可访问的目录内，两套各自最新的非空备份均为 11 月 7 日。查备份服务日志和挂载，再生成备份并校验压缩与 SQL 可读性。
 2. 核实第二套自动登录暂停的用途，恢复上游登录。用隔离测试会话确认入站、当前列表、图片配置和发送。
 3. 修复训练页有真实待审样本时的窄屏溢出。核对 11 月 28 日部署代码对应的 Git 记录和 Docker 标签。
+
+## 95. 2026-11-30 淘宝多号查单闭环、全平台特征采样与OSS多节点容灾
+
+### 95.1 新增模块与闭环能力
+
+- **Electron 桌面工作台**：新增 `desktop/` 与 `scripts/launch-desktop.js`，支持托盘驻留、窗口截图与本地通知。
+- **淘宝多号极速查单 + Docker 独立保活**：新增 `alimama-helper/` 桌面端与 `lib/alimama-bridge.js`、`lib/alimama-protocol.js`、`lib/cert-card-node-renderer.js`；Win 端上报在线账号 Cookie/UA 至容器 `config/alimama-bridge.json`，容器按每 9 分钟错峰保活并合并 `Set-Cookie`，丢失/未绑定时纯 Node `@napi-rs/canvas` 生成带红章与 UTC+8 时间戳的 `@2x` 诊断核验图。
+- **全平台订单特征采样与淘宝防误判门控**：`lib/taobao-bind-guard.js` 与 `public/js/order-matcher.js` 对 8 大平台（`taobao/jd/pdd/vip/meituan/eleme/douyin/kuaishou`）采样**单号长度 + 连字符形态 + 号段前缀（`lenPrefix2/lenPrefix3`）**并跨平台消歧（如 `16:36*` 锁定京东、`19:50*` 锁定抖音、`19:11*` 锁定美团），防止 16 位京东单号受历史淘口令上下文干扰被误判为淘宝；同时 `lib/alimama-protocol.js` 严格过滤 `媒体memberId`/`memberId`/`淘宝联盟`，并对官方“用户输入校验不通过”直接触发 `skipped_invalid_order_no` 拦截。
+
+### 95.2 七牛 OSS 上传超时容灾修复
+
+- **现象**：`/local/oss-upload` 偶发在 `upload_upstream` 阶段卡满 60 秒（504），且手工从会话框发图同样失败。原因为 Node 全局 `undici` keep-alive 池长连接半断与单域名 `upload.qiniup.com` 无容灾，且浏览器端在代理超时后阻断直传兜底。
+- **修复**：新增 `lib/oss-uploader.js`，每次上传强制使用独立短连接（`agent: false`、`family: 4`、`Connection: close`）、5 秒 TLS 握手超时与 15 秒单次超时，并按 `upload-z0 / up-z0 / up / upload`（含 HTTP 备选与 `614 file exists` 幂等校验）自动故障转移；`public/app.js` 放开代理超时后的多节点浏览器直传兜底。
+- **实测验收**：本地 44 项测试与语法检查全部通过；`192.168.9.83:5177` 连续 3 次 `/local/oss-upload` 实测（首轮模拟并真实命中 `upload.qiniup.com` / `upload-z0.qiniup.com` 15s 超时后自动切换 `up-z0.qiniup.com` 495ms 成功），三次均返回 HTTP 200 且七牛 CDN `HEAD` 均 200；625 条全平台订单样本实测入库完成。
