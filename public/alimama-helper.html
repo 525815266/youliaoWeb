@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>淘宝联盟多号快查与账号监控台</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --accent: #ea580c;
+      --ok: #15803d;
+      --ok-bg: #dcfce7;
+      --warn: #b45309;
+      --warn-bg: #fef3c7;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+    }
+    .topbar {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .topbar-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #ff6a00, #ea580c);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .topbar h1 { margin: 0; font-size: 16px; }
+    .topbar p { margin: 2px 0 0; font-size: 11px; color: #94a3b8; }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(148, 163, 184, 0.22);
+      color: #e2e8f0;
+    }
+    .pill.is-ok { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    .pill.is-warn { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+    .pill.is-danger { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+    .container {
+      max-width: 1320px;
+      margin: 16px auto;
+      padding: 0 16px 28px;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 960px) {
+      .container { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .card-head h2 { margin: 0; font-size: 14px; }
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .btn-sm { padding: 4px 9px; font-size: 11px; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-accent { background: var(--accent); color: #fff; }
+    .btn-ghost { background: #fff; border-color: var(--border); color: var(--text); }
+    .btn-danger { background: var(--danger-bg); color: var(--danger); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .account-list { display: flex; flex-direction: column; gap: 8px; }
+    .acc-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .acc-item.is-slider { border-color: #f59e0b; background: #fffbeb; }
+    .acc-item.is-expired { border-color: #ef4444; background: #fef2f2; }
+    .acc-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .acc-badge {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .acc-badge.is-online { background: var(--ok-bg); color: var(--ok); }
+    .acc-badge.is-needs_slider { background: var(--warn-bg); color: var(--warn); }
+    .acc-badge.is-expired,
+    .acc-badge.is-error { background: var(--danger-bg); color: var(--danger); }
+    .acc-badge.is-unknown,
+    .acc-badge.is-disabled { background: #e2e8f0; color: #475569; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .main-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    textarea, input[type="text"], input[type="password"], select {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      width: 100%;
+    }
+    .query-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: stretch; }
+    .btn-col { display: flex; flex-direction: column; gap: 6px; min-width: 150px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .chip {
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      border-radius: 999px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip.is-active { background: #fff7ed; border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .diag-bar { display: grid; grid-template-columns: 220px 1fr auto; gap: 8px; }
+    @media (max-width: 700px) { .diag-bar, .query-row { grid-template-columns: 1fr; } }
+    .strip { display: flex; flex-wrap: wrap; gap: 8px; }
+    .strip-chip {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    .strip-chip.is-hit { border-color: #22c55e; background: #f0fdf4; }
+    .result-list { display: flex; flex-direction: column; gap: 10px; }
+    .order-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: grid;
+      grid-template-columns: 68px 1fr;
+      gap: 12px;
+    }
+    .order-img {
+      width: 68px;
+      height: 68px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #f1f5f9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+    .tag { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #f1f5f9; }
+    .tag.is-acc { background: #eff6ff; color: #1d4ed8; }
+    .tag.is-ok { background: var(--ok-bg); color: var(--ok); }
+    .tag.is-warn { background: var(--warn-bg); color: var(--warn); }
+    .tag.is-danger { background: var(--danger-bg); color: var(--danger); }
+    .diag-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .diag-card.is-hit { border-color: #22c55e; }
+    .diag-card.is-muted { opacity: 0.78; }
+    .summary-card { border-color: #93c5fd; background: #f8fbff; }
+    .summary-lines { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .summary-line {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: #fff;
+      font-family: "Consolas", "Microsoft YaHei UI", monospace; font-size: 12.5px;
+    }
+    .summary-line.is-found { border-color: #86efac; background: #f0fdf4; color: #166534; }
+    .summary-line.is-reason { border-color: #fdba74; background: #fff7ed; color: #9a3412; }
+    .summary-line.is-invalid { border-color: #fca5a5; background: #fef2f2; color: #991b1b; }
+    .summary-line.is-empty { color: var(--muted); }
+    .diag-body {
+      margin-top: 8px;
+      white-space: pre-wrap;
+      line-height: 1.55;
+      background: #f8fafc;
+      padding: 10px;
+      border-radius: 8px;
+    }
+    .empty {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+      background: #fff;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.5);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+    .modal-backdrop[hidden] { display: none; }
+    .modal-card {
+      width: 560px;
+      max-width: 94vw;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: #fff;
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      background: #0f172a;
+      color: #fff;
+      padding: 9px 14px;
+      border-radius: 8px;
+      z-index: 200;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-icon">盟</div>
+      <div>
+        <h1>淘宝联盟多号快查与账号监控台</h1>
+        <p>实时联动 Windows 查单助手 / Docker 容器兜底模式 · 一次请求并发查询全部联盟账号</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="modePill" class="pill">检测通道中...</span>
+      <span id="countPill" class="pill">0 个账号</span>
+      <button id="refreshStatusBtn" class="btn btn-ghost" type="button">刷新状态</button>
+      <button id="openConfigModalBtn" class="btn btn-ghost" type="button">容器接入/兜底设置</button>
+      <a class="btn btn-primary" href="/" style="text-decoration:none;">返回悠聊工作台</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <aside class="card">
+      <div class="card-head">
+        <h2>联盟账号保活监控</h2>
+        <button id="remoteCheckAllBtn" class="btn btn-sm btn-primary" type="button">远程全检</button>
+      </div>
+      <p id="workerMetaText" class="muted">等待状态同步...</p>
+      <div id="accountList" class="account-list"></div>
+    </aside>
+
+    <div class="main-col">
+      <section class="card">
+        <div class="card-head">
+          <h2>多号并发查单</h2>
+          <span id="extractHint" class="muted">支持单个/多个订单号，或直接粘贴客户整段聊天记录</span>
+        </div>
+        <div class="query-row">
+          <textarea id="orderInput" rows="2" placeholder="输入订单号（如 3316607762118021590），或粘贴包含单号的客户对话..."></textarea>
+          <div class="btn-col">
+            <button id="queryBtn" class="btn btn-primary" type="button">跨全号查单</button>
+            <button id="queryRecentBtn" class="btn btn-ghost" type="button">拉取近7天订单</button>
+          </div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;cursor:pointer;">
+          <input id="autoDiagnoseToggle" type="checkbox" checked style="width:auto;" />
+          <span>自动联查丢单原因与子订单（生成一行一单纯摘要）</span>
+        </label>
+      </section>
+
+      <div id="accountSummaryStrip" class="strip"></div>
+      <div id="orderResults" class="result-list">
+        <div class="empty">输入淘宝订单号后点击“跨全号查单”，系统会通过在线的 Windows 助手（或容器兜底账号）并发检索全部联盟账号。</div>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>官方 AI 查单助手并发诊断</h2>
+          <span class="muted">调用 pub.alimama.com 官方诊断流</span>
+        </div>
+        <div id="presetChips" class="chips"></div>
+        <div class="diag-bar">
+          <input id="diagOrderInput" type="text" placeholder="淘宝订单号" />
+          <input id="diagQuestionInput" type="text" value="订单丢单原因查询" placeholder="问题描述" />
+          <button id="diagBtn" class="btn btn-accent" type="button">并发诊断</button>
+        </div>
+      </section>
+
+      <div id="diagnoseResults" class="result-list"></div>
+
+      <section class="card" id="bindGuardCard">
+        <div class="card-head">
+          <h2>悠聊 5 分钟绑定失败自动查单闭环（区分淘宝/抖音 · 1小时防刷屏）</h2>
+          <div style="display:flex;gap:6px;">
+            <button id="guardSampleBtn" class="btn btn-sm btn-ghost" type="button">采样单号前缀</button>
+            <button id="guardScanBtn" class="btn btn-sm btn-primary" type="button">立即巡检</button>
+            <button id="guardClearCooldownBtn" class="btn btn-sm btn-ghost" type="button">清空1h冷却</button>
+          </div>
+        </div>
+        <div id="bindGuardSummary" class="muted">加载闭环状态中...</div>
+      </section>
+    </div>
+  </main>
+
+  <div id="configModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Docker / 悠聊联动与容器独立保活配置</h2>
+        <button id="closeConfigBtn" class="btn btn-sm btn-ghost" type="button">关闭</button>
+      </div>
+      <div style="display:grid;gap:8px;padding:10px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="cfgPreferDockerToggle" type="checkbox" checked style="width:auto;" />
+          <span><b>Docker 优先直连查单（推荐）</b> · 同步 Win 授权后，由飞牛容器纯内网直连淘宝与悠聊</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="cfgDockerKeepAliveToggle" type="checkbox" checked style="width:auto;" />
+          <span><b>开启 Docker 容器后台独立保活</b> · 关掉 Win 电脑也能保持 Cookie 在线</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;">
+          <span class="muted" style="white-space:nowrap;">容器保活间隔（分钟）</span>
+          <input id="cfgDockerKeepAliveInterval" type="number" min="3" max="60" value="9" style="width:90px;" />
+        </label>
+      </div>
+      <label>
+        <span class="muted">本机 Windows 助手直连地址（同机部署时生效）</span>
+        <input id="cfgLocalHelperUrl" type="text" placeholder="http://127.0.0.1:18765" />
+      </label>
+      <label>
+        <span class="muted">桥接鉴权密钥（可选，与 Win 助手上填的 bridgeKey 一致）</span>
+        <input id="cfgBridgeKey" type="password" placeholder="留空表示不修改现有密钥" />
+      </label>
+      <div style="border-top:1px solid #e2e8f0;padding-top:10px;">
+        <div class="card-head">
+          <h2 style="font-size:13px;">容器端应急 Cookie 兜底账号（Win 助手不在线时使用）</h2>
+        </div>
+        <div style="display:grid;gap:8px;">
+          <input id="cloudAccLabel" type="text" placeholder="账号备注名（如：备用联盟号1）" />
+          <textarea id="cloudAccCookie" rows="3" placeholder="粘贴 pub.alimama.com 的完整 Cookie 字符串（必须含 _tb_token_ 与登录 cookie）"></textarea>
+          <button id="addCloudAccountBtn" class="btn btn-sm btn-accent" type="button">添加兜底 Cookie 账号</button>
+        </div>
+        <div id="cloudAccountsList" class="account-list" style="margin-top:10px;"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="saveConfigBtn" class="btn btn-primary" type="button">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="certModal" class="modal-backdrop" hidden>
+    <div class="modal-card" style="width:760px;">
+      <div class="card-head">
+        <h2 id="certModalTitle">订单归因核验截图预览（媒体ID已隐藏）</h2>
+        <button id="closeCertModalBtn" class="btn btn-sm btn-ghost" type="button">关闭</button>
+      </div>
+      <div style="background:#f1f5f9;border:1px solid #e2e8f0;border-radius:10px;padding:10px;max-height:68vh;overflow:auto;display:flex;justify-content:center;">
+        <img id="certModalImg" src="" alt="订单归因核验截图" style="max-width:100%;height:auto;border-radius:8px;display:block;" />
+      </div>
+      <p class="muted" style="margin:0;">已自动隐藏媒体 memberId，可直接复制图片或在图片上右键“复制图片”发送给客户。</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="downloadCertModalBtn" class="btn btn-ghost" type="button">下载 PNG</button>
+        <button id="copyCertModalBtn" class="btn btn-primary" type="button">复制图片到剪贴板</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/js/alimama-cert-card.js"></script>
+  <script src="/js/alimama-helper.js"></script>
+</body>
+</html>

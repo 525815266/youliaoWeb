@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>淘宝联盟多号查单与保活助手</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-badge">盟</div>
+        <div>
+          <h1>淘宝联盟多号查单与保活助手</h1>
+          <p class="subtitle">独立会话隔离 · 自动填充账密 · 手动滑块合规 · 多号并发查单与悠聊联动</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="localApiBadge" class="status-pill is-muted">本地 API 启动中...</span>
+        <span id="uplinkSummaryBadge" class="status-pill is-muted">未上报容器</span>
+        <button id="checkAllBtn" class="btn btn-primary" type="button">立即全账号保活巡检</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="panel-head">
+          <h2>联盟账号池 <span id="accountCountBadge" class="count-badge">0</span></h2>
+          <button id="addAccountBtn" class="btn btn-sm btn-accent" type="button">+ 添加账号</button>
+        </div>
+        <div class="keepalive-bar">
+          <label class="switch-row">
+            <input id="keepAliveToggle" type="checkbox" checked />
+            <span>后台定时保活</span>
+          </label>
+          <span id="keepAliveMeta" class="muted-text">每 10 分钟</span>
+        </div>
+        <div id="accountList" class="account-list"></div>
+      </aside>
+
+      <main class="main-panel">
+        <nav class="main-tabs" role="tablist">
+          <button class="tab-btn is-active" data-tab="query" type="button">多号极速查单</button>
+          <button class="tab-btn" data-tab="diagnose" type="button">官方 AI 查单助手诊断</button>
+          <button class="tab-btn" data-tab="settings" type="button">Docker / 悠聊联动设置</button>
+        </nav>
+
+        <section id="tab-query" class="tab-pane is-active">
+          <div class="card query-box">
+            <div class="query-header">
+              <label for="orderQueryInput">输入淘宝订单号（支持多个单号或直接粘贴整段客户聊天内容自动提取）</label>
+              <span id="extractedPreview" class="muted-text"></span>
+            </div>
+            <div class="query-controls">
+              <textarea id="orderQueryInput" rows="2" placeholder="例如：3316607762118021590 或粘贴客户发来的多笔订单截图文字/聊天记录..."></textarea>
+              <div class="query-actions">
+                <button id="queryOrdersBtn" class="btn btn-primary" type="button">一键跨全号查单</button>
+                <button id="queryRecentBtn" class="btn btn-ghost" type="button">拉取近7天全部订单</button>
+              </div>
+            </div>
+            <div class="query-filters">
+              <div class="filter-group">
+                <span>开始日期</span>
+                <input id="queryStartDate" type="date" />
+                <span>结束日期</span>
+                <input id="queryEndDate" type="date" />
+              </div>
+              <div class="filter-group">
+                <span>时间类型</span>
+                <select id="queryTimeType">
+                  <option value="2">付款时间 (queryType=2)</option>
+                  <option value="1">创建时间 (queryType=1)</option>
+                  <option value="3">结算时间 (queryType=3)</option>
+                </select>
+                <span>状态筛选</span>
+                <select id="queryTkStatus">
+                  <option value="">全部状态</option>
+                  <option value="12">已付款 (12)</option>
+                  <option value="14">确认收货/成功 (14)</option>
+                  <option value="3">已结算 (3)</option>
+                  <option value="13">已失效 (13)</option>
+                </select>
+                <label class="switch-row" title="对未命中订单及包含多子单的父订单自动联查官方丢单原因，并提炼为一行一单摘要">
+                  <input id="autoDiagnoseToggle" type="checkbox" checked />
+                  <span>自动联查丢单原因与子订单</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div id="queryAccountSummary" class="account-summary-strip"></div>
+          <div id="orderResults" class="order-results">
+            <div class="empty-box">输入订单号后点击“一键跨全号查单”，将同时在所有在线联盟账号中检索并汇总展示。</div>
+          </div>
+        </section>
+
+        <section id="tab-diagnose" class="tab-pane">
+          <div class="card query-box">
+            <div class="query-header">
+              <label for="diagnoseOrderInput">订单丢单 / 无补贴 / 佣金差异 官方助手并发诊断</label>
+              <span class="muted-text">调用联盟官方 cps/assistant/order/chat.json 接口</span>
+            </div>
+            <div class="preset-chips" id="presetQuestionChips"></div>
+            <div class="diagnose-row">
+              <input id="diagnoseOrderInput" type="text" placeholder="输入淘宝子订单号或父订单号，例如 3316593831046389568" />
+              <input id="diagnoseQuestionInput" type="text" value="订单丢单原因查询" placeholder="问题描述" />
+              <button id="runDiagnoseBtn" class="btn btn-primary" type="button">全账号并发诊断</button>
+            </div>
+          </div>
+          <div id="diagnoseResults" class="diagnose-results">
+            <div class="empty-box">选择预设问题并输入订单号，系统会同时询问所有在线联盟账号，自动置顶命中推广关系的诊断结论。</div>
+          </div>
+        </section>
+
+        <section id="tab-settings" class="tab-pane">
+          <div class="card settings-card">
+            <h3>本机服务与保活策略</h3>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>本机名称（容器管理页展示）</span>
+                <input id="settingMachineName" type="text" />
+              </label>
+              <label class="field">
+                <span>本地 HTTP API 端口</span>
+                <input id="settingLocalPort" type="number" min="1024" max="65535" />
+              </label>
+              <label class="field">
+                <span>保活巡检间隔（分钟）</span>
+                <input id="settingKeepAliveInterval" type="number" min="2" max="60" />
+              </label>
+            </div>
+            <label class="switch-row mt-8">
+              <input id="settingSyncAuthToUplink" type="checkbox" checked />
+              <span>自动将已登录账号 Cookie 与浏览器指纹同步至 Docker 容器（同步后关闭电脑仍可独立保活与查单）</span>
+            </label>
+            <label class="switch-row mt-8">
+              <input id="settingCloseToTray" type="checkbox" checked />
+              <span>关闭主窗口时最小化到系统托盘保持后台查单与保活</span>
+            </label>
+          </div>
+
+          <div class="card settings-card">
+            <div class="panel-head">
+              <h3>悠聊 / Docker 容器主动上报节点</h3>
+              <div class="btn-row">
+                <button id="addPresetLocalBtn" class="btn btn-sm btn-ghost" type="button">+ 本机 5177</button>
+                <button id="addPresetFnosBtn" class="btn btn-sm btn-ghost" type="button">+ 飞牛 192.168.9.83:5177</button>
+                <button id="addPresetPublicBtn" class="btn btn-sm btn-ghost" type="button">+ 公网工作台</button>
+                <button id="addUplinkBtn" class="btn btn-sm btn-accent" type="button">+ 自定义节点</button>
+              </div>
+            </div>
+            <p class="muted-text mb-10">开启后，本桌面程序会主动通过长连接与容器端保持联动：自动同步授权 Cookie（同宽带出口零跨网风控），容器端 24 小时保活并在悠聊内网直连查单、发核验图；遇到滑块时再由本程序弹窗人工完成。</p>
+            <div id="uplinkList" class="uplink-list"></div>
+            <div class="settings-footer">
+              <button id="syncAuthNowBtn" class="btn btn-accent" type="button">立即同步授权到 Docker</button>
+              <button id="reconnectUplinksBtn" class="btn btn-ghost" type="button">立即重连全部上报节点</button>
+              <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <h3>本地 API 接口说明（供脚本/本机悠聊直连）</h3>
+            <pre id="apiDocsPre" class="code-box"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="accountModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="accountModalTitle">添加淘宝联盟账号</h3>
+        <button id="closeAccountModalBtn" class="icon-btn" type="button">×</button>
+      </div>
+      <div class="modal-body">
+        <input id="editAccountId" type="hidden" />
+        <label class="field">
+          <span>账号备注名（如：主号-云秘网络 / 备用号2）</span>
+          <input id="editAccountLabel" type="text" placeholder="便于在查单结果中一眼区分" />
+        </label>
+        <label class="field">
+          <span>淘宝登录账号 / 手机号</span>
+          <input id="editAccountLoginId" type="text" placeholder="用于登录页自动填充 #fm-login-id" />
+        </label>
+        <label class="field">
+          <span>淘宝登录密码（使用 Windows DPAPI 安全加密保存于本地）</span>
+          <input id="editAccountPassword" type="password" placeholder="留空表示保持原有密码不变" />
+        </label>
+        <p class="muted-text">说明：打开登录窗时仅自动填充账号密码，不触碰淘宝滑块/短信/风控校验，由您手动点击登录并完成滑块。</p>
+      </div>
+      <div class="modal-foot">
+        <button id="cancelAccountModalBtn" class="btn btn-ghost" type="button">取消</button>
+        <button id="saveAccountBtn" class="btn btn-primary" type="button">保存账号</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="certPreviewModal" class="modal-backdrop" hidden>
+    <div class="modal-card is-wide">
+      <div class="modal-head">
+        <h3 id="certPreviewTitle">订单归因核验截图预览（媒体ID已隐藏）</h3>
+        <button id="closeCertPreviewBtn" class="icon-btn" type="button">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="cert-preview-wrap">
+          <img id="certPreviewImg" class="cert-preview-img" alt="订单归因核验截图" />
+        </div>
+        <p id="certPreviewHint" class="muted-text">已自动隐藏媒体 memberId，可直接复制图片粘贴发送给客户。</p>
+      </div>
+      <div class="modal-foot">
+        <button id="downloadCertBtn" class="btn btn-ghost" type="button">下载 PNG 图片</button>
+        <button id="copyCertFromModalBtn" class="btn btn-primary" type="button">复制图片到剪贴板</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="lib/alimama-cert-card.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>

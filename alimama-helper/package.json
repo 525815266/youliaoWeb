@@ -1,0 +1,53 @@
+{
+  "name": "alimama-order-helper",
+  "version": "1.0.0",
+  "description": "淘宝联盟多账号免切换查单、自动保活与悠聊客服联动桌面助手 (Electron)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "build:win": "electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.youchat.alimamahelper",
+    "productName": "淘宝联盟多号查单助手",
+    "directories": {
+      "output": "dist"
+    },
+    "asarUnpack": [
+      "assets/**/*"
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "account-preload.js",
+      "index.html",
+      "renderer.js",
+      "styles.css",
+      "lib/**/*",
+      "assets/**/*"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
