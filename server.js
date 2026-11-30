@@ -191,6 +191,8 @@ const MAX_CAPTURE_TEXT = 8000;
 const MAX_LINK_PREVIEW_BYTES = 900000;
 const API_PROXY_TIMEOUT_MS = 60000;
 const OSS_UPLOAD_TIMEOUT_MS = 60000;
+const CHAT_IMAGE_UPLOAD_BUDGET_MS = 20000;
+const CHAT_IMAGE_UPLOAD_ATTEMPT_MS = 6500;
 const AI_PROXY_TIMEOUT_MS = 90000;
 const MEDIA_PROXY_TIMEOUT_MS = 30000;
 const PROMPTWORKS_TIMEOUT_MS = Math.max(10000, Number(process.env.PROMPTWORKS_TIMEOUT_MS || 60000));
@@ -1196,8 +1198,8 @@ async function resolveGuardAccountId(contactId, hintAccountId = "", apiBase = DE
   return getDefaultGuardAccountId(apiBase);
 }
 
-async function warmUpUploadedImageUrl(url) {
-  return warmUpOssPublicUrl(url);
+function verifyExistingImageUrl(url, timeoutMs) {
+  return warmUpOssPublicUrl(url, { timeoutMs, retryDelaysMs: [] });
 }
 
 async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, apiBase = DEFAULT_API_BASE) {
@@ -1219,15 +1221,18 @@ async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer
     fileName: safeName,
     contentType: contentType || "image/jpeg",
     buffer,
-    totalTimeoutMs: OSS_UPLOAD_TIMEOUT_MS,
+    totalTimeoutMs: CHAT_IMAGE_UPLOAD_BUDGET_MS,
+    attemptTimeoutMs: CHAT_IMAGE_UPLOAD_ATTEMPT_MS,
     verifyExistingUrl: candidatePublicUrl
-      ? () => warmUpUploadedImageUrl(candidatePublicUrl)
+      ? (_, timeoutMs) => verifyExistingImageUrl(candidatePublicUrl, timeoutMs)
       : null
   });
   if (!uploadResult.ok) throw new Error(describeOssUploadFailure(uploadResult.status, uploadResult.text));
   const rawUrl = extractUploadedUrl(parseMaybeJson(uploadResult.text), publicHost, objectKey);
   if (!rawUrl) throw new Error("图片上传完成但未生成外网地址");
-  await warmUpUploadedImageUrl(rawUrl);
+  if (!uploadResult.publicUrlVerified && !await warmUpOssPublicUrl(rawUrl)) {
+    throw new Error("图片已上传，但外网地址暂不可读取，未提交给客户");
+  }
   return toWeChatCompatibleOssUrl(rawUrl);
 }
 
@@ -4014,9 +4019,10 @@ async function handleOssUpload(req, res) {
       fileName,
       contentType,
       buffer,
-      totalTimeoutMs: OSS_UPLOAD_TIMEOUT_MS,
+      totalTimeoutMs: CHAT_IMAGE_UPLOAD_BUDGET_MS,
+      attemptTimeoutMs: CHAT_IMAGE_UPLOAD_ATTEMPT_MS,
       verifyExistingUrl: candidatePublicUrl
-        ? () => warmUpUploadedImageUrl(candidatePublicUrl)
+        ? (_, timeoutMs) => verifyExistingImageUrl(candidatePublicUrl, timeoutMs)
         : null
     });
     stage = "read_upstream_response";
@@ -4024,23 +4030,29 @@ async function handleOssUpload(req, res) {
     const usedEndpoint = upstream.endpoint || endpoint;
     const parsed = parseMaybeJson(text);
     const rawUrl = extractUploadedUrl(parsed, publicHost, objectKey);
-    let warmed = false;
-    if (upstream.ok && rawUrl) {
+    let warmed = Boolean(upstream.publicUrlVerified);
+    if (upstream.ok && rawUrl && !warmed) {
       stage = "warmup_cdn";
-      warmed = await warmUpUploadedImageUrl(rawUrl);
+      warmed = await warmUpOssPublicUrl(rawUrl);
     }
-    const url = toWeChatCompatibleOssUrl(rawUrl);
+    const ok = upstream.ok && Boolean(rawUrl) && warmed;
+    const url = ok ? toWeChatCompatibleOssUrl(rawUrl) : "";
+    const responseStatus = ok ? 200 : 502;
+    const elapsedMs = Date.now() - startedAt;
 
     captureApi({
       at: new Date().toISOString(),
       method: req.method,
       url: req.url,
       target: usedEndpoint,
-      status: upstream.status,
+      status: responseStatus,
       requestBody: JSON.stringify({
         fileName,
         contentType,
         bytes: buffer.length,
+        stage,
+        elapsedMs,
+        upstreamStatus: upstream.status,
         objectKey,
         warmed,
         url,
@@ -4051,17 +4063,17 @@ async function handleOssUpload(req, res) {
       responseBody: trimCaptureText(text, 1200)
     });
 
-    sendJson(res, upstream.ok ? 200 : 502, {
-      success: upstream.ok,
+    sendJson(res, responseStatus, {
+      success: ok,
       status: upstream.status,
-      message: upstream.ok ? "" : describeOssUploadFailure(upstream.status, text),
-      retryable: upstream.ok ? false : (upstream.retryable ?? (upstream.status >= 500 || upstream.status === 408 || upstream.status === 429)),
+      message: ok ? "" : upstream.ok ? "图片已上传，但外网地址暂不可读取，未提交给客户" : describeOssUploadFailure(upstream.status, text),
+      retryable: !ok && (upstream.ok || upstream.retryable === true),
       url,
       httpsUrl: rawUrl,
       warmed,
       objectKey,
       bytes: buffer.length,
-      elapsedMs: Date.now() - startedAt,
+      elapsedMs,
       endpointHost: getUploadEndpointHost(usedEndpoint),
       attempts: upstream.attempts || [],
       response: trimCaptureText(text, 1200)
@@ -4075,7 +4087,7 @@ async function handleOssUpload(req, res) {
       url: req.url,
       target: endpoint || "/local/oss-upload",
       status: timedOut ? 504 : 502,
-      requestBody: JSON.stringify({ stage, bytes: uploadBytes, elapsedMs, endpointHost: getUploadEndpointHost(endpoint) }),
+      requestBody: JSON.stringify({ stage, bytes: uploadBytes, elapsedMs, endpointHost: getUploadEndpointHost(endpoint), attempts: error.attempts || [] }),
       error: error.message
     });
     sendJson(res, timedOut ? 504 : 502, {

@@ -19,7 +19,7 @@ test("a Basic-protected browser request preserves its YouChat login token throug
     state: { token: "YouChat test session" }, API_REQUEST_TIMEOUT_MS: 1000,
     apiPath: (value) => `/api${value}`, toFormData: (data) => data,
     parsePayload: JSON.parse, log: () => {}, summarize: (value) => value,
-    fetchWithTimeout: async (url, options) => {
+    fetchWithTimeout: async (url, options, _timeout, _label, consume) => {
       assert.equal(url, "/api/Contact/GetContactList");
       assert.equal(options.headers.Authorization, undefined);
       const upstream = proxyContext.sanitizeProxyRequestHeaders({
@@ -32,7 +32,7 @@ test("a Basic-protected browser request preserves its YouChat login token throug
       assert.equal(upstream.connection, undefined);
       assert.equal(upstream.host, undefined);
       checked = true;
-      return { ok: true, status: 200, text: async () => '{"success":true}' };
+      return consume({ ok: true, status: 200, text: async () => '{"success":true}' });
     }
   });
   const browserStart = browserSource.indexOf("async function api(");
@@ -97,10 +97,21 @@ test("known hub notifications record metadata without forwarding message bodies"
   assert.ok(received.every((args) => args.length === 1 && typeof args[0] === "string"));
 });
 
-test("browser and proxy map native Tencent COS fields; Qiniu remains unchanged", () => {
+test("server upload paths map native Tencent COS and Qiniu multipart fields", () => {
   const config = { txHostUrl: "https://example.cos.ap-shanghai.myqcloud.com", txPolicy: "policy",
     txQak: "access-id", txQkeyTime: "100;200", txQsignature: "signature" };
-  for (const [file, builder] of [["server.js", "buildOssFormData"], ["public/app.js", "buildOssUploadForm"]]) {
+  for (const [file, builder] of [["server.js", "buildOssFormData"], ["lib/oss-uploader.js", "extractOssFieldEntries"]]) {
+    if (builder === "extractOssFieldEntries") {
+      const { extractOssFieldEntries } = require("../lib/oss-uploader");
+      assert.deepEqual(Object.fromEntries(extractOssFieldEntries(config, "test.png")), {
+        key: "test.png", policy: "policy", "q-sign-algorithm": "sha1", "q-ak": "access-id",
+        "q-key-time": "100;200", "q-signature": "signature", success_action_status: "200"
+      });
+      assert.deepEqual(Object.fromEntries(extractOssFieldEntries({ qnToken: "test-token" }, "test.png")), {
+        key: "test.png", token: "test-token"
+      });
+      continue;
+    }
     const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
     const first = (...values) => values.find((value) => value !== undefined && value !== null && value !== "");
     const context = vm.createContext({ FormData, Blob, firstNonEmpty: first, firstValue: first, normalizeUploadEndpoint: (value) => value });
@@ -111,9 +122,7 @@ test("browser and proxy map native Tencent COS fields; Qiniu remains unchanged",
       vm.runInContext(source.slice(start, end), context);
     }
     assert.equal(context.extractUploadEndpoint(config), config.txHostUrl);
-    const build = (cfg) => builder === "buildOssFormData"
-      ? context[builder](cfg, "test.png", "test.png", "image/png", Buffer.from("test"))
-      : context[builder](cfg, "test.png", new Blob(["test"], { type: "image/png" }), "test.png");
+    const build = (cfg) => context[builder](cfg, "test.png", "test.png", "image/png", Buffer.from("test"));
     const cos = build(config);
     for (const [name, value] of Object.entries({ key: "test.png", policy: "policy", "q-sign-algorithm": "sha1",
       "q-ak": "access-id", "q-key-time": "100;200", "q-signature": "signature", success_action_status: "200" })) {
@@ -166,7 +175,8 @@ test("oss-uploader uses fresh sockets, fails over from stalled Qiniu endpoint, f
 
   // Candidate list includes Qiniu z0 failover clusters cleanly
   const qiniuCandidates = buildOssEndpointCandidates("https://upload.qiniup.com/", { qnToken: "tok" });
-  assert.equal(qiniuCandidates[0], "https://upload.qiniup.com/");
+  assert.equal(qiniuCandidates[0], "https://up-z0.qiniup.com/");
+  assert.ok(qiniuCandidates.every((url) => url.startsWith("https:")));
   assert.ok(qiniuCandidates.includes("https://upload-z0.qiniup.com/"));
   assert.ok(qiniuCandidates.includes("https://up-z0.qiniup.com/"));
 
@@ -300,9 +310,85 @@ test("toWeChatCompatibleOssUrl converts qiniu.yunsert.com HTTPS to HTTP and warm
   const port = edge.address().port;
   const ok = await warmUpOssPublicUrl(`http://127.0.0.1:${port}/test.jpg`, {
     retryDelaysMs: [20, 40],
-    settleDelayMs: 0,
     timeoutMs: 1000
   });
   assert.equal(ok, true);
   assert.equal(hits, 2);
+});
+
+test("image upload does not submit an unavailable CDN URL or retry through the browser", async () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
+  const start = serverSource.indexOf("async function handleOssUpload(");
+  const end = serverSource.indexOf("\nfunction describeOssUploadFailure(", start);
+  let serverResponse;
+  const config = { qnDomain: "https://qiniu.yunsert.com" };
+  const server = vm.createContext({
+    Buffer, CHAT_IMAGE_UPLOAD_BUDGET_MS: 20000, CHAT_IMAGE_UPLOAD_ATTEMPT_MS: 6500,
+    readBody: async () => Buffer.from(JSON.stringify({ config, objectKey: "test.jpg", base64: "aW1hZ2U=" })),
+    sendJson: (_, status, payload) => { serverResponse = { status, payload }; },
+    extractUploadEndpoint: () => "https://up-z0.qiniup.com/", firstNonEmpty: (...items) => items.find(Boolean),
+    joinUrl: (base, key) => `${base}/${key}`, parseMaybeJson: JSON.parse,
+    extractUploadedUrl: (_, base, key) => `${base}/${key}`, getUploadEndpointHost: () => "up-z0.qiniup.com",
+    warmUpOssPublicUrl: async () => false, toWeChatCompatibleOssUrl: () => { throw new Error("unexpected public URL"); },
+    uploadOssWithFailover: async () => ({ ok: true, status: 200, text: '{"key":"test.jpg"}' }),
+    captureApi: () => {}, summarizeUploadConfig: () => ({}), trimCaptureText: (text) => text
+  });
+  vm.runInContext(serverSource.slice(start, end), server);
+  await server.handleOssUpload({ method: "POST", url: "/local/oss-upload" }, {});
+  assert.equal(serverResponse.status, 502);
+  assert.equal(serverResponse.payload.url, "");
+  assert.equal(serverResponse.payload.warmed, false);
+
+  const browserSource = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const uploads = [];
+  const browser = vm.createContext({
+    IMAGE_CONFIG_TIMEOUT_MS: 6000, LOCAL_IMAGE_UPLOAD_TIMEOUT_MS: 27000,
+    prepareImageForUpload: async (file) => file, createOssUploadFileName: () => "test.jpg",
+    setSendingStage: () => {}, api: async () => ({ success: true, data: config }),
+    getData: (payload) => payload.data, extractUploadEndpoint: server.extractUploadEndpoint,
+    buildOssObjectKey: (_, name) => name, fileToBase64: async () => "aW1hZ2U=",
+    log: () => {}, summarize: (item) => item, parsePayload: JSON.parse, getMessage: (item) => item.message,
+    fetchWithTimeout: async (url, _options, timeout, _label, consume) => {
+      uploads.push(url);
+      assert.equal(timeout, 27000);
+      return consume({ ok: false, text: async () => JSON.stringify(serverResponse.payload) });
+    }
+  });
+  const uploadStart = browserSource.indexOf("async function uploadChatImage(");
+  const uploadEnd = browserSource.indexOf("\nfunction fileToBase64(", uploadStart);
+  vm.runInContext(browserSource.slice(uploadStart, uploadEnd), browser);
+  await assert.rejects(browser.uploadChatImage({ name: "test.jpg", type: "image/jpeg" }, 42), /外网地址暂不可读取/);
+  assert.deepEqual(uploads, ["/local/oss-upload"]);
+});
+
+test("image submission requires a business acknowledgement and retains the original contact on a switch", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const start = source.indexOf("async function sendChatContent(");
+  const end = source.indexOf("\nfunction assertActiveContact(", start);
+  let reply = { success: true, data: false };
+  let calls = 0;
+  const original = { id: 42, accountId: 2 };
+  const browser = vm.createContext({
+    state: { activeContact: { id: 99, accountId: 4 } }, IMAGE_SEND_TIMEOUT_MS: 10000,
+    getContactId: (contact) => contact.id, getAccountId: (contact) => contact.accountId,
+    toWeChatSendImageUrl: (url) => url, getData: (result) => result?.data,
+    getMessage: (result) => result?.message, commitActiveContactFocusWatermark: () => assert.fail("wrong conversation"),
+    api: async (route, payload, options) => {
+      calls += 1;
+      assert.equal(route, "/ChatContent/SendMsg");
+      assert.equal(payload.contactId, original.id);
+      assert.equal(payload.accountId, original.accountId);
+      assert.equal(options.timeoutMs, 10000);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    }
+  });
+  vm.runInContext(source.slice(start, end), browser);
+  const params = { content: "https://cdn.example/test.jpg", contentType: 1, contact: original };
+  await assert.rejects(browser.sendChatContent(params), /未确认接收/);
+  reply = new Error("request timed out");
+  await assert.rejects(browser.sendChatContent(params), /提交结果未知/);
+  reply = { success: true, data: true };
+  assert.equal(await browser.sendChatContent(params), reply);
+  assert.equal(calls, 3);
 });

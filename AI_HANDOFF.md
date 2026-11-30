@@ -4,6 +4,12 @@
 
 ## Mission
 
+2026-11-30 image send follow-up in `PROJECT_MEMORY.md` section 96. Both fnOS Web containers run the bounded upload and explicit acceptance changes.
+
+- `lib/oss-uploader.js` and `server.js`: 20s total upload budget, 6.5s endpoint attempts, HTTPS Qiniu upload, exact relay URL verification, and capture stage/attempt timing. HTTP 200 from OSS alone is insufficient for `/local/oss-upload` to return a sendable URL.
+- `public/app.js`: single proxy request, 27s proxy wait and 10s `SendMsg` wait for each image. Check `success=true,data=true` for business acceptance. Failed or uncertain submissions retain unsent drafts. Keep relay acceptance and recipient delivery distinct. Use isolated recipient confirmation for delivery verification.
+- Live primary 5177 uploaded an 8,871-byte JPEG in 14.441s and the resulting URL returned JPEG bytes. Two 46,417-byte uploads reached a bounded 504 in 20s. Host curl also stalled at larger sizes, with TCP retransmissions. Secondary 5178 remained disconnected and its native backend returned no OSS config. The test runs did not post to customer chats.
+
 2026-11-30 Taobao multi-account lookup, Docker keep-alive, all-platform order feature sampling, and resilient OSS uploader integrated and deployed (`5177` & `5178`):
 
 - `lib/oss-uploader.js`: Fresh TCP/TLS sockets (`agent: false`, 5s handshake timeout, 15s attempt timeout) with Qiniu multi-cluster failover (`upload-z0`, `up-z0`, `up`, `upload`, `614` recovery, 4xx fast-fail) + browser fallback in `public/app.js`.

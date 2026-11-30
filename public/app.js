@@ -16,8 +16,9 @@ const AI_PROVIDER_STORAGE_KEY = "youchat.ai.provider";
 const AI_PROVIDER_SETTINGS_STORAGE_KEY = "youchat.ai.providers";
 const DEFAULT_AI_PROVIDER = "sub2";
 const API_REQUEST_TIMEOUT_MS = 45000;
-const IMAGE_UPLOAD_TIMEOUT_MS = 60000;
-const LOCAL_IMAGE_UPLOAD_TIMEOUT_MS = 70000;
+const LOCAL_IMAGE_UPLOAD_TIMEOUT_MS = 27000;
+const IMAGE_CONFIG_TIMEOUT_MS = 6000;
+const IMAGE_SEND_TIMEOUT_MS = 10000;
 const MAX_UPLOAD_IMAGE_EDGE = 1600;
 const MAX_UPLOAD_IMAGE_BYTES = 700 * 1024;
 const IMAGE_UPLOAD_JPEG_QUALITY = 0.86;
@@ -3849,7 +3850,7 @@ function apiPath(path) {
   return `/api${normalized}?__target=${encodeURIComponent(state.apiBase)}`;
 }
 
-async function fetchWithTimeout(resource, options = {}, timeoutMs = API_REQUEST_TIMEOUT_MS, label = "request") {
+async function fetchWithTimeout(resource, options = {}, timeoutMs = API_REQUEST_TIMEOUT_MS, label = "request", consume) {
   const controller = new AbortController();
   const externalSignal = options.signal;
   let timedOut = false;
@@ -3865,7 +3866,8 @@ async function fetchWithTimeout(resource, options = {}, timeoutMs = API_REQUEST_
   }
 
   try {
-    return await fetch(resource, { ...options, signal: controller.signal });
+    const response = await fetch(resource, { ...options, signal: controller.signal });
+    return consume ? await consume(response) : response;
   } catch (error) {
     if (timedOut) throw new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
     if (error?.name === "AbortError") throw new Error(`${label} was canceled`);
@@ -3892,12 +3894,11 @@ async function api(path, data = {}, options = {}) {
   }
 
   const started = Date.now();
-  const response = await fetchWithTimeout(apiPath(path), {
+  const { response, text } = await fetchWithTimeout(apiPath(path), {
     method,
     headers,
     body: ["GET", "HEAD"].includes(method) ? undefined : body
-  }, options.timeoutMs || API_REQUEST_TIMEOUT_MS, `${method} ${path}`);
-  const text = await response.text();
+  }, options.timeoutMs || API_REQUEST_TIMEOUT_MS, `${method} ${path}`, async (response) => ({ response, text: await response.text() }));
   const payload = parsePayload(text);
 
   log(`${method} ${path}`, {
@@ -8733,7 +8734,8 @@ function triggerHistoryAutoLoad() {
 async function sendText() {
   return withSendingLock(async () => {
     const { blocks, images } = parseComposerBlocks();
-    const contactId = getContactId(state.activeContact);
+    const contact = state.activeContact;
+    const contactId = getContactId(contact);
     const latestBeforeSend = getLatestActionableInboundMessage();
     const matchedSkillBeforeSend = resolveManualReplySkillTarget(latestBeforeSend);
     const hasContent = blocks.some((b) => b.type === "text" && b.content.trim()) || images.length;
@@ -8742,13 +8744,13 @@ async function sendText() {
       return;
     }
 
-    let textSubmitted = false;
+    const submittedBlocks = new Set();
     const submittedImageIds = new Set();
     try {
       const imageUrlMap = new Map();
       for (const [index, image] of images.entries()) {
         setSendingStage(`正在上传第 ${index + 1}/${images.length} 张图片...`);
-        const imageUrl = image.uploadUrl || await uploadChatImage(image.file);
+        const imageUrl = image.uploadUrl || await uploadChatImage(image.file, contactId);
         image.uploadUrl = imageUrl;
         imageUrlMap.set(image.id, imageUrl);
       }
@@ -8757,8 +8759,8 @@ async function sendText() {
         if (block.type === "text" && block.content.trim()) {
           if (sentBlockCount > 0) await delay(350);
           setSendingStage("正在提交文字消息...");
-          await sendChatContent({ content: block.content.trim(), contentType: 0 });
-          textSubmitted = true;
+          await sendChatContent({ content: block.content.trim(), contentType: 0, contact });
+          submittedBlocks.add(block);
           sentBlockCount += 1;
         } else if (block.type === "image") {
           const imageUrl = imageUrlMap.get(block.imageId);
@@ -8767,38 +8769,42 @@ async function sendText() {
             setSendingStage("正在提交图片消息...");
             await sendChatContent({
               content: imageUrl,
-              contentType: block.image.file?.type === "image/gif" ? 4 : 1
+              contentType: block.image.file?.type === "image/gif" ? 4 : 1,
+              contact
             });
             submittedImageIds.add(block.imageId);
+            submittedBlocks.add(block);
             sentBlockCount += 1;
           }
         }
       }
       const allImageUrls = images.map((img) => imageUrlMap.get(img.id)).filter(Boolean);
       const allText = blocks.filter((b) => b.type === "text").map((b) => b.content).join("\n").trim();
-      setReplyTextContent("");
-      clearDraftImages();
-      setMobileComposerToolsOpen(false);
-      clearAiSuggestion();
-      touchActiveContact(allText || (allImageUrls.length ? "[image]" : ""));
-      markContactRead(state.activeContact);
+      if (String(getContactId(state.activeContact)) === String(contactId)) {
+        setReplyTextContent("");
+        clearDraftImages();
+        setMobileComposerToolsOpen(false);
+        clearAiSuggestion();
+        touchActiveContact(allText || (allImageUrls.length ? "[image]" : ""));
+        markContactRead(contact);
+      }
       schedulePostSendMaintenance({
-        contact: state.activeContact,
+        contact,
         text: allText,
         imageUrls: allImageUrls,
         matchedSkill: matchedSkillBeforeSend
       });
-      toast(allImageUrls.length ? "文字和图片已提交到悠聊服务。" : "消息已提交到悠聊服务。");
+      toast(allImageUrls.length ? "图片已提交，悠聊尚未提供送达回执。" : "消息已提交到悠聊服务。");
     } catch (error) {
-      if (textSubmitted) setReplyTextContent("");
-      if (submittedImageIds.size) {
-        state.draftImages = state.draftImages.filter((image) => !submittedImageIds.has(image.id));
-        if (el.replyText) {
-          el.replyText.querySelectorAll(".inline-draft-image").forEach((imgEl) => {
-            if (submittedImageIds.has(imgEl.dataset.imageId)) imgEl.remove();
-          });
-        }
-        renderDraftImages();
+      const sameContact = String(getContactId(state.activeContact)) === String(contactId);
+      if (sameContact && submittedBlocks.size && el.replyText) {
+        const remainingNodes = blocks.filter((block) => !submittedBlocks.has(block)).map((block) => {
+          if (block.type === "text") return document.createTextNode(block.content);
+          return el.replyText.querySelector(`[data-image-id="${CSS.escape(block.imageId)}"]`);
+        }).filter(Boolean);
+        el.replyText.replaceChildren(...remainingNodes);
+        for (const imageId of submittedImageIds) removeDraftImage(imageId);
+        updateComposerStatus();
       }
       toast(`发送失败：${error.message}`, true);
     }
@@ -8847,19 +8853,30 @@ function toWeChatSendImageUrl(url) {
   return raw.replace(/^https:\/\/(qiniu\.yunsert\.com)(\/.*)$/i, "http://$1$2");
 }
 
-async function sendChatContent({ content, contentType = 0 }) {
-  const contactId = getContactId(state.activeContact);
-  const outgoingContent = (contentType === 1 || contentType === 4)
+async function sendChatContent({ content, contentType = 0, contact = state.activeContact }) {
+  const contactId = getContactId(contact);
+  const isImage = contentType === 1 || contentType === 4;
+  const outgoingContent = isImage
     ? toWeChatSendImageUrl(content)
     : content;
   if (!contactId || !outgoingContent) throw new Error("缺少会话或消息内容");
   const res = await api("/ChatContent/SendMsg", {
     contactId,
     content: outgoingContent,
-    accountId: getAccountId(state.activeContact),
+    accountId: getAccountId(contact),
     contentType
+  }, isImage ? { timeoutMs: IMAGE_SEND_TIMEOUT_MS } : {}).catch((error) => {
+    if (isImage && /timed out|超时|failed to fetch|network/i.test(error.message)) {
+      throw new Error("图片提交结果未知，请先核对对方是否收到，再决定是否重发");
+    }
+    throw error;
   });
-  commitActiveContactFocusWatermark({ acknowledgeAll: true, updateDom: true });
+  if (res?.success !== true || getData(res) !== true) {
+    throw new Error(getMessage(res) || "悠聊未确认接收这条消息");
+  }
+  if (String(getContactId(state.activeContact)) === String(contactId)) {
+    commitActiveContactFocusWatermark({ acknowledgeAll: true, updateDom: true });
+  }
   return res;
 }
 
@@ -9003,20 +9020,23 @@ async function handleImageFileSelected() {
 }
 
 async function sendImageFile(file, options = {}) {
-  assertActiveContact();
+  const contact = state.activeContact;
+  const contactId = assertActiveContact();
   if (!file.type.startsWith("image/")) throw new Error("请选择图片文件");
-  const imageUrl = await uploadChatImage(file);
+  const imageUrl = await uploadChatImage(file, contactId);
   setSendingStage("正在提交图片消息...");
-  await sendChatContent({ content: imageUrl, contentType: file.type === "image/gif" ? 4 : 1 });
+  await sendChatContent({ content: imageUrl, contentType: file.type === "image/gif" ? 4 : 1, contact });
   if (!options.silent) {
-    touchActiveContact("[image]");
-    markContactRead(state.activeContact);
+    if (String(getContactId(state.activeContact)) === String(contactId)) {
+      touchActiveContact("[image]");
+      markContactRead(contact);
+    }
     schedulePostSendMaintenance({
-      contact: state.activeContact,
+      contact,
       text: "",
       imageUrls: [imageUrl]
     });
-    toast("图片已提交到悠聊服务。");
+    toast("图片已提交，悠聊尚未提供送达回执。");
   }
   return imageUrl;
 }
@@ -9220,70 +9240,30 @@ function replaceImageExtension(fileName = "image.png", extension = ".jpg") {
   return `${base}${extension}`;
 }
 
-async function uploadChatImage(file) {
-  const contactId = assertActiveContact();
+async function uploadChatImage(file, contactId = assertActiveContact()) {
   const uploadFile = await prepareImageForUpload(file);
   const uploadFileName = createOssUploadFileName(uploadFile);
   setSendingStage("正在获取图片上传配置...");
   const payload = await api("/ChatContent/GetOssConfig", {
     contactId,
     fileName: uploadFileName
-  });
+  }, { timeoutMs: IMAGE_CONFIG_TIMEOUT_MS });
   const config = getData(payload) || {};
   log("oss config", summarize(config));
 
-  const directUrl = extractUploadedFileUrl(config);
-  if (directUrl && !extractUploadEndpoint(config)) return directUrl;
-
-  const endpoint = extractUploadEndpoint(config);
-  if (!endpoint) {
-    throw new Error("已拿到上传配置，但未识别到 OSS 上传地址，请继续抓包确认 GetOssConfig 返回结构");
+  if (!extractUploadEndpoint(config)) {
+    throw new Error("悠聊未提供可用的图片存储配置，请检查这套客服的登录和存储状态");
   }
 
   const objectKey = buildOssObjectKey(config, uploadFileName);
   const localPayload = { config, objectKey, file: uploadFile, fileName: uploadFileName };
-  let proxyError = null;
   try {
-    setSendingStage("正在通过本地代理上传图片...");
+    setSendingStage("正在上传并检查图片地址...");
     return await uploadImageViaLocalProxy(localPayload);
   } catch (error) {
-    proxyError = error;
     log("local oss upload failed", { error: error.message, objectKey });
-    if (error.noBrowserFallback) throw new Error(formatImageUploadFailure(error));
+    throw new Error(formatImageUploadFailure(error));
   }
-
-  const isQiniu = Boolean(config.qnToken || config.qiniuToken || config.uploadToken) || /qiniup\.com/i.test(endpoint);
-  const directCandidates = [endpoint];
-  if (isQiniu) {
-    for (const fallbackUrl of ["https://upload-z0.qiniup.com/", "https://up-z0.qiniup.com/"]) {
-      if (!directCandidates.includes(fallbackUrl)) directCandidates.push(fallbackUrl);
-    }
-  }
-
-  let directError = null;
-  for (const targetEndpoint of directCandidates) {
-    try {
-      setSendingStage("正在通过浏览器直传图片...");
-      const uploadForm = buildOssUploadForm(config, objectKey, uploadFile, uploadFileName);
-      const response = await fetchWithTimeout(targetEndpoint, {
-        method: "POST",
-        body: uploadForm
-      }, Math.min(IMAGE_UPLOAD_TIMEOUT_MS, 20000), "image upload");
-      const text = await response.text();
-      log("oss upload response", { endpoint: targetEndpoint, status: response.status, response: text.slice(0, 600) });
-      if (!response.ok) throw new Error(`OSS 上传失败 HTTP ${response.status}`);
-
-      const uploadedUrl = extractUploadedFileUrl(parsePayload(text)) ||
-        extractUploadedFileUrl(config, objectKey) ||
-        joinUrl(targetEndpoint, objectKey);
-      if (!uploadedUrl) throw new Error("OSS 上传完成，但未生成图片地址");
-      return uploadedUrl;
-    } catch (error) {
-      directError = error;
-      log("browser oss upload failed", { endpoint: targetEndpoint, error: error.message, proxyError: proxyError?.message, objectKey });
-    }
-  }
-  throw new Error(formatImageUploadFailure(proxyError, directError));
 }
 
 function isImageUploadTimeout(error) {
@@ -9307,21 +9287,18 @@ async function uploadImageViaLocalProxy({ config, objectKey, file, fileName }) {
     contentType: file.type,
     base64: await fileToBase64(file)
   };
-  const response = await fetchWithTimeout("/local/oss-upload", {
+  const { response, text } = await fetchWithTimeout("/local/oss-upload", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
-  }, LOCAL_IMAGE_UPLOAD_TIMEOUT_MS, "local image upload");
-  const text = await response.text();
+  }, LOCAL_IMAGE_UPLOAD_TIMEOUT_MS, "local image upload", async (response) => ({ response, text: await response.text() }));
   const result = parsePayload(text) || {};
   log("local oss upload", summarize(result));
-  if (!response.ok || result.success === false || !result.url) {
+  if (!response.ok || result.success !== true || result.warmed !== true || !result.url) {
     const detail = result.error && result.error !== result.message
       ? `${getMessage(result) || "图片上传代理失败"}：${result.error}`
       : getMessage(result);
-    const error = new Error(detail || "图片上传代理未返回图片地址");
-    error.noBrowserFallback = result.retryable === false;
-    throw error;
+    throw new Error(detail || "图片上传代理未确认外网图片地址可读取");
   }
   return result.url;
 }
@@ -9419,75 +9396,6 @@ function getSafeImageExtension(fileName = "", contentType = "") {
   if (type.includes("jpeg") || type.includes("jpg")) return ".jpg";
   if (type.includes("bmp")) return ".bmp";
   return ".png";
-}
-
-function buildOssUploadForm(config, objectKey, file, fileName = "") {
-  const form = new FormData();
-  const qiniuToken = firstValue(config.qnToken, config.qiniuToken, config.uploadToken);
-  const fieldMap = qiniuToken
-    ? {
-        key: objectKey,
-        token: qiniuToken
-      }
-    : config.txHostUrl && config.txPolicy
-    ? {
-        key: objectKey,
-        policy: config.txPolicy,
-        "q-sign-algorithm": "sha1",
-        "q-ak": config.txQak,
-        "q-key-time": config.txQkeyTime,
-        "q-signature": config.txQsignature,
-        success_action_status: "200"
-      }
-    : {
-        key: objectKey,
-        policy: firstValue(config.policy, config.Policy),
-        signature: firstValue(config.signature, config.Signature),
-        OSSAccessKeyId: firstValue(config.OSSAccessKeyId, config.accessid, config.accessId, config.AccessKeyId, config.accessKeyId),
-        success_action_status: firstValue(config.success_action_status, config.successActionStatus, "200"),
-        callback: config.callback,
-        "x-oss-security-token": firstValue(config.securityToken, config.SecurityToken, config.token, config.stsToken)
-      };
-
-  Object.entries(fieldMap).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== "") form.append(key, value);
-  });
-
-  const extraFields = config.formData || config.form || config.fields;
-  if (extraFields && typeof extraFields === "object") {
-    Object.entries(extraFields).forEach(([key, value]) => {
-      if (!form.has(key) && value !== undefined && value !== null) form.append(key, value);
-    });
-  }
-
-  form.append("file", file, fileName || file.name);
-  return form;
-}
-
-function extractUploadedFileUrl(payload, objectKey = "") {
-  const data = getData(payload) || payload || {};
-  if (typeof data === "string") return /^https?:\/\//i.test(data) || data.startsWith("//") ? normalizeImageUrl(data) : "";
-  const url = firstValue(
-    data.fileUrl,
-    data.url,
-    data.imageUrl,
-    data.imgUrl,
-    data.path,
-    data.fullPath,
-    data.objectUrl,
-    data.Location,
-    data.location
-  );
-  if (url && (/^https?:\/\//i.test(String(url)) || String(url).startsWith("//"))) return normalizeImageUrl(url);
-  const host = firstValue(data.qnDomain, data.qiniuDomain, data.publicDomain, data.cdnDomain) || extractUploadEndpoint(data);
-  const key = objectKey || firstValue(data.key, data.objectKey, data.fileKey, data.path);
-  return host && key ? joinUrl(host, key) : "";
-}
-
-function joinUrl(base, pathValue) {
-  const baseText = String(base || "").replace(/\/+$/, "");
-  const pathText = String(pathValue || "").replace(/^\/+/, "");
-  return pathText ? `${baseText}/${pathText}` : baseText;
 }
 
 async function showRedPackModal() {
@@ -10485,6 +10393,7 @@ function handleToolModalBodyKeydown(event) {
 
 async function sendSuggestionSteps(suggestion) {
   return withSendingLock(async () => {
+    const contact = state.activeContact;
     const steps = getSuggestionStepsForSend(suggestion).filter((step) => step.content || step.url);
     if (!steps.length) {
       toast("推荐内容为空。", true);
@@ -10494,9 +10403,11 @@ async function sendSuggestionSteps(suggestion) {
     try {
       for (const step of steps) {
         if (step.type === "image") {
-          await sendChatContent({ content: absolutizeLocalUrl(step.url || step.content), contentType: 1 });
+          setSendingStage("正在提交图片消息...");
+          await sendChatContent({ content: absolutizeLocalUrl(step.url || step.content), contentType: 1, contact });
         } else {
-          await sendChatContent({ content: step.content, contentType: 0 });
+          setSendingStage("正在提交文字消息...");
+          await sendChatContent({ content: step.content, contentType: 0, contact });
         }
         await delay(250);
       }
@@ -10505,7 +10416,7 @@ async function sendSuggestionSteps(suggestion) {
       await learnFromSentSuggestion(suggestion, steps);
       touchActiveContact(getSuggestionTextForComposer(suggestion).slice(0, 80) || "[suggestion]");
       await loadMessages(1, "replace", { forceBottom: true });
-      toast("技能推荐已发送。");
+      toast(steps.some((step) => step.type === "image") ? "图片已提交，悠聊尚未提供送达回执。" : "技能推荐已提交。");
     } catch (error) {
       toast(`推荐发送失败：${error.message}`, true);
     }
