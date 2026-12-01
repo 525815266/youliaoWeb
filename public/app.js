@@ -16,13 +16,16 @@ const AI_PROVIDER_STORAGE_KEY = "youchat.ai.provider";
 const AI_PROVIDER_SETTINGS_STORAGE_KEY = "youchat.ai.providers";
 const DEFAULT_AI_PROVIDER = "sub2";
 const API_REQUEST_TIMEOUT_MS = 45000;
-const LOCAL_IMAGE_UPLOAD_TIMEOUT_MS = 27000;
+const LOCAL_IMAGE_UPLOAD_TIMEOUT_MS = 52000;
+const DIRECT_IMAGE_UPLOAD_ATTEMPT_MS = 20000;
+const DIRECT_IMAGE_UPLOAD_STALL_MS = 12000;
+const OSS_VERIFY_TIMEOUT_MS = 10000;
 const IMAGE_CONFIG_TIMEOUT_MS = 6000;
 const IMAGE_SEND_TIMEOUT_MS = 10000;
 const MAX_UPLOAD_IMAGE_EDGE = 1600;
-const MAX_UPLOAD_IMAGE_BYTES = 700 * 1024;
-const IMAGE_UPLOAD_JPEG_QUALITY = 0.86;
-const IMAGE_UPLOAD_MIN_JPEG_QUALITY = 0.58;
+const MAX_UPLOAD_IMAGE_BYTES = 320 * 1024;
+const IMAGE_UPLOAD_JPEG_QUALITY = 0.84;
+const IMAGE_UPLOAD_MIN_JPEG_QUALITY = 0.54;
 const POST_SEND_REFRESH_DELAY_MS = 80;
 const SIGNALR_KEEP_ALIVE_MS = window.YouChatSignalRPolicy.keepAliveMs;
 const SIGNALR_START_TIMEOUT_MS = 12000;
@@ -9251,12 +9254,82 @@ async function uploadChatImage(file, contactId = assertActiveContact()) {
   const config = getData(payload) || {};
   log("oss config", summarize(config));
 
-  if (!extractUploadEndpoint(config)) {
+  const endpoint = extractUploadEndpoint(config);
+  if (!endpoint) {
     throw new Error("悠聊未提供可用的图片存储配置，请检查这套客服的登录和存储状态");
   }
 
   const objectKey = buildOssObjectKey(config, uploadFileName);
   const localPayload = { config, objectKey, file: uploadFile, fileName: uploadFileName };
+
+  if (canUseDirectQiniuUpload(config, endpoint)) {
+    const directEndpoint = getDirectQiniuEndpoint(endpoint);
+    const publicHost = firstUploadValue(config.qnDomain, config.qiniuDomain, directEndpoint);
+    const candidateUrl = publicHost && objectKey ? joinOssUrl(publicHost, objectKey) : "";
+    let directResult = null;
+    try {
+      setSendingStage("正在直传图片...");
+      let lastPercentReported = -1;
+      directResult = await uploadImageDirectToQiniu({
+        config,
+        endpoint: directEndpoint,
+        objectKey,
+        file: uploadFile,
+        fileName: uploadFileName,
+        onProgress: (percent) => {
+          if (percent !== lastPercentReported) {
+            lastPercentReported = percent;
+            setSendingStage(`正在直传图片 ${percent}%...`);
+          }
+        }
+      });
+    } catch (error) {
+      if (error?.skipProxyFallback) {
+        log("direct qiniu upload fast-failed", { error: error.message, objectKey });
+        throw new Error(formatImageUploadFailure(error));
+      }
+      if (error?.uploadCompleted && candidateUrl) {
+        try {
+          setSendingStage("直传可能已送达，正在确认外网图片地址...");
+          return await verifyUploadedImageViaLocal({
+            url: candidateUrl,
+            objectKey,
+            endpointHost: getUploadHostName(directEndpoint),
+            bytes: uploadFile.size,
+            elapsedMs: error.elapsedMs || 0,
+            source: "browser_direct_timeout_recover"
+          });
+        } catch {
+          // Recovery check failed; proceed cleanly to single local proxy fallback below
+        }
+      }
+      log("direct qiniu upload failed, falling back to local proxy", { error: error.message, objectKey });
+      try {
+        setSendingStage("直传受阻，改用服务端代理上传...");
+        return await uploadImageViaLocalProxy(localPayload);
+      } catch (proxyError) {
+        log("local oss upload failed", { error: proxyError.message, objectKey });
+        throw new Error(formatImageUploadFailure(proxyError));
+      }
+    }
+
+    const rawUrl = directResult.rawUrl || candidateUrl;
+    try {
+      setSendingStage("正在校验外网图片地址...");
+      return await verifyUploadedImageViaLocal({
+        url: rawUrl,
+        objectKey,
+        endpointHost: directResult.endpointHost || getUploadHostName(directEndpoint),
+        bytes: uploadFile.size,
+        elapsedMs: directResult.elapsedMs,
+        source: directResult.recovered614 ? "browser_direct_614" : "browser_direct"
+      });
+    } catch (verifyError) {
+      log("direct qiniu verify failed", { error: verifyError.message, objectKey, rawUrl });
+      throw new Error(formatImageUploadFailure(verifyError));
+    }
+  }
+
   try {
     setSendingStage("正在上传并检查图片地址...");
     return await uploadImageViaLocalProxy(localPayload);
@@ -9264,6 +9337,186 @@ async function uploadChatImage(file, contactId = assertActiveContact()) {
     log("local oss upload failed", { error: error.message, objectKey });
     throw new Error(formatImageUploadFailure(error));
   }
+}
+
+function firstUploadValue(...values) {
+  for (const val of values) {
+    if (val !== undefined && val !== null && String(val).trim() !== "") return String(val).trim();
+  }
+  return "";
+}
+
+function joinOssUrl(base, key) {
+  const baseText = String(base || "").replace(/\/+$/, "");
+  const pathText = String(key || "").replace(/^\/+/, "");
+  return pathText ? `${baseText}/${pathText}` : baseText;
+}
+
+function getUploadHostName(urlStr) {
+  try {
+    return new URL(urlStr).host;
+  } catch {
+    return "";
+  }
+}
+
+function canUseDirectQiniuUpload(config = {}, endpoint = "") {
+  if (typeof XMLHttpRequest !== "function" || typeof FormData !== "function") return false;
+  const qnToken = firstUploadValue(config.qnToken, config.qiniuToken, config.uploadToken);
+  return Boolean(qnToken) && /qiniup\.com/i.test(String(endpoint || ""));
+}
+
+function getDirectQiniuEndpoint(endpoint = "") {
+  const clean = String(endpoint || "").trim().replace(/^http:/i, "https:");
+  if (/^https:\/\/(upload|up)\.qiniup\.com\/?$/i.test(clean)) {
+    return "https://up-z0.qiniup.com/";
+  }
+  return clean;
+}
+
+function uploadImageDirectToQiniu({ config = {}, endpoint, objectKey, file, fileName, onProgress }) {
+  const qnToken = firstUploadValue(config.qnToken, config.qiniuToken, config.uploadToken);
+  if (!qnToken) return Promise.reject(new Error("缺少七牛上传凭证"));
+
+  const attemptTimeoutMs = typeof DIRECT_IMAGE_UPLOAD_ATTEMPT_MS === "number" ? DIRECT_IMAGE_UPLOAD_ATTEMPT_MS : 20000;
+  const stallTimeoutMs = typeof DIRECT_IMAGE_UPLOAD_STALL_MS === "number" ? DIRECT_IMAGE_UPLOAD_STALL_MS : 12000;
+  const publicHost = firstUploadValue(config.qnDomain, config.qiniuDomain, endpoint);
+  const endpointHost = getUploadHostName(endpoint);
+  const startedAt = Date.now();
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    let totalTimer = null;
+    let stallTimer = null;
+    let lastLoaded = 0;
+    let uploadFinished = false;
+
+    const cleanup = () => {
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const rejectWith = (message, extras = {}) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error(message);
+      err.elapsedMs = Date.now() - startedAt;
+      err.uploadCompleted = uploadFinished || (lastLoaded > 0 && Number(file?.size || 0) > 0 && lastLoaded >= file.size * 0.85);
+      Object.assign(err, extras);
+      reject(err);
+    };
+
+    const armStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        try {
+          xhr.abort();
+        } catch {}
+        rejectWith("OSS direct upload stalled timeout", { isTimeout: true });
+      }, stallTimeoutMs);
+    };
+
+    totalTimer = setTimeout(() => {
+      try {
+        xhr.abort();
+      } catch {}
+      rejectWith(`OSS direct upload timed out after ${Math.round(attemptTimeoutMs / 1000)}s`, { isTimeout: true });
+    }, attemptTimeoutMs);
+
+    armStallTimer();
+
+    if (xhr.upload) {
+      xhr.upload.onprogress = (event) => {
+        if (settled) return;
+        const loaded = Number(event?.loaded || 0);
+        if (loaded > lastLoaded) {
+          lastLoaded = loaded;
+          armStallTimer();
+        }
+        const total = Number(event?.lengthComputable ? event.total : file?.size || 0);
+        if (total > 0 && typeof onProgress === "function") {
+          onProgress(Math.max(1, Math.min(99, Math.round((loaded / total) * 100))));
+        }
+      };
+      xhr.upload.onload = () => {
+        if (settled) return;
+        uploadFinished = true;
+        armStallTimer();
+        setSendingStage("图片已传完，等待存储服务确认...");
+      };
+    }
+
+    xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const elapsedMs = Date.now() - startedAt;
+      const text = String(xhr.responseText || "");
+      const status = Number(xhr.status || 0);
+      if (status >= 200 && status < 300) {
+        const parsed = parsePayload(text);
+        const key = (parsed && typeof parsed === "object" && parsed.key) ? String(parsed.key) : objectKey;
+        const rawUrl = publicHost && key ? joinOssUrl(publicHost, key) : "";
+        resolve({ rawUrl, key, elapsedMs, endpointHost, recovered614: false });
+        return;
+      }
+      if (status === 614) {
+        const rawUrl = publicHost && objectKey ? joinOssUrl(publicHost, objectKey) : "";
+        resolve({ rawUrl, key: objectKey, elapsedMs, endpointHost, recovered614: true });
+        return;
+      }
+      if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        const msg = status === 451 && /arrears|recharge/i.test(text)
+          ? "图片存储服务欠费，请联系悠聊服务商恢复该账号的存储服务"
+          : `图片存储服务拒绝上传（HTTP ${status}）`;
+        const err = new Error(msg);
+        err.status = status;
+        err.skipProxyFallback = true;
+        err.elapsedMs = elapsedMs;
+        reject(err);
+        return;
+      }
+      const err = new Error(`七牛直传返回异常状态（HTTP ${status || "network"}）`);
+      err.status = status;
+      err.elapsedMs = elapsedMs;
+      reject(err);
+    };
+
+    xhr.onerror = () => rejectWith("network request failed");
+    xhr.onabort = () => rejectWith("OSS direct upload timed out", { isTimeout: true });
+
+    const form = new FormData();
+    if (objectKey) form.append("key", objectKey);
+    form.append("token", qnToken);
+    form.append("file", file, fileName || file?.name || "upload.jpg");
+    xhr.open("POST", endpoint, true);
+    xhr.send(form);
+  });
+}
+
+async function verifyUploadedImageViaLocal({ url, objectKey, endpointHost, bytes, elapsedMs, source = "browser_direct" }) {
+  const verifyTimeoutMs = typeof OSS_VERIFY_TIMEOUT_MS === "number" ? OSS_VERIFY_TIMEOUT_MS : 10000;
+  const { response, text } = await fetchWithTimeout("/local/oss-verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url, objectKey, endpointHost, bytes, elapsedMs, source })
+  }, verifyTimeoutMs, "local image verify", async (resp) => ({ response: resp, text: await resp.text() }));
+  const result = parsePayload(text) || {};
+  log("local oss verify", summarize(result));
+  if (!response.ok || result.success !== true || result.warmed !== true || !result.url) {
+    const err = new Error(getMessage(result) || "图片已上传，但外网地址暂不可读取，未提交给客户");
+    err.skipProxyFallback = true;
+    throw err;
+  }
+  return result.url;
 }
 
 function isImageUploadTimeout(error) {
@@ -10348,6 +10601,83 @@ function handleToolModalBodyClick(event) {
       orderNo: target.dataset.orderNo || "",
       imageOnly: target.dataset.imageOnly === "1"
     });
+  } else if (action === "alimama-fill-helper-url") {
+    event?.preventDefault?.();
+    const input = $("alimamaLocalHelperUrlInput");
+    if (input) {
+      input.value = target.dataset.url || "";
+      state.alimamaModalDirty = true;
+      input.focus();
+      if (typeof input.select === "function") input.select();
+      toast("已填入查单接口地址，点击右下角“保存桥接设置”生效。");
+    }
+  } else if (action === "alimama-gen-bridge-key") {
+    event?.preventDefault?.();
+    const input = $("alimamaBridgeKeyInput");
+    if (input) {
+      const randomHex = Array.from({ length: 20 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+      const nextKey = `yc_${randomHex}`;
+      input.type = "text";
+      input.value = nextKey;
+      state.alimamaModalDirty = true;
+      input.focus();
+      if (typeof input.select === "function") input.select();
+      copyToClipboard(nextKey, "已生成随机桥接密钥并复制，请同步粘贴到 Win 助手并保存。");
+    }
+  } else if (action === "alimama-copy-bridge-key") {
+    event?.preventDefault?.();
+    const val = $("alimamaBridgeKeyInput")?.value?.trim() || "";
+    if (!val) {
+      toast("当前密钥输入框为空，可先输入或点击“生成随机密钥”。", true);
+    } else {
+      copyToClipboard(val, "已复制当前填写的桥接密钥。");
+    }
+  } else if (action === "alimama-set-reply-mode") {
+    event?.preventDefault?.();
+    const mode = target.dataset.mode || "text";
+    applyAlimamaReplyModeUI(mode);
+    state.alimamaModalDirty = true;
+  } else if (action === "alimama-insert-template-token") {
+    event?.preventDefault?.();
+    const textarea = $("guardReplyTemplateInput");
+    const token = target.dataset.token || "";
+    if (textarea && token) {
+      const start = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
+      const end = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : start;
+      const prev = textarea.value || "";
+      textarea.value = `${prev.slice(0, start)}${token}${prev.slice(end)}`;
+      const nextPos = start + token.length;
+      textarea.focus();
+      if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(nextPos, nextPos);
+      }
+      state.alimamaModalDirty = true;
+      const previewEl = $("guardTemplatePreview");
+      if (previewEl && !previewEl.hidden) {
+        previewEl.textContent = previewGuardReplyTemplateText(textarea.value);
+      }
+    }
+  } else if (action === "alimama-preview-template") {
+    event?.preventDefault?.();
+    const textarea = $("guardReplyTemplateInput");
+    const previewEl = $("guardTemplatePreview");
+    if (textarea && previewEl) {
+      previewEl.textContent = previewGuardReplyTemplateText(textarea.value);
+      previewEl.hidden = false;
+    }
+  } else if (action === "alimama-reset-template") {
+    event?.preventDefault?.();
+    const textarea = $("guardReplyTemplateInput");
+    if (textarea) {
+      textarea.value = state.taobaoBindGuardStatus?.defaultReplyTemplate || DEFAULT_GUARD_REPLY_TEMPLATE;
+      state.alimamaModalDirty = true;
+      const previewEl = $("guardTemplatePreview");
+      if (previewEl) {
+        previewEl.textContent = previewGuardReplyTemplateText(textarea.value);
+        previewEl.hidden = false;
+      }
+      toast("已恢复默认回复模板，点击保存生效。");
+    }
   }
 }
 
@@ -10356,6 +10686,8 @@ function handleToolModalBodyInput(event) {
     filterUserTypePicker(event.target.value);
   } else if (state.activeModal?.type === "database" && event.target.matches("#databaseDeleteStart, #databaseDeleteEnd, #databaseDeleteConfirm")) {
     updateDatabaseDeleteConfirmState();
+  } else if (state.activeModal?.type === "alimama-bridge") {
+    state.alimamaModalDirty = true;
   }
 }
 
@@ -10368,6 +10700,8 @@ function handleToolModalBodyChange(event) {
     loadClientNoticeEvents();
   } else if (state.activeModal?.type === "database" && event.target.matches("#databaseDeleteStart, #databaseDeleteEnd, #databaseDeleteConfirm")) {
     updateDatabaseDeleteConfirmState();
+  } else if (state.activeModal?.type === "alimama-bridge") {
+    state.alimamaModalDirty = true;
   }
 }
 
@@ -15112,9 +15446,9 @@ function renderOrderLookupNotice() {
           <button class="mini-action outline" type="button" data-action="dismiss-alimama-results">收起</button>
         </div>
         <div class="alimama-card-toolbar">
-          ${hasLostLines ? `<button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="lookup">插入核验图</button>` : ""}
+          ${summary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="lookup-plain">填入纯摘要</button>` : ""}
+          ${hasLostLines ? `<button class="mini-action outline" type="button" data-action="insert-alimama-cert" data-cert-source="lookup">插入核验图</button>` : ""}
           ${hasLostLines ? `<button class="mini-action outline" type="button" data-action="preview-alimama-cert" data-cert-source="lookup">预览核验图</button>` : ""}
-          ${summary?.plainText ? `<button class="mini-action outline" type="button" data-action="fill-alimama-reply" data-summary-mode="lookup-plain">填入纯摘要</button>` : ""}
           ${alimamaLookup.queriedOrderNos?.[0] ? `<button class="mini-action outline" type="button" data-action="diagnose-alimama-order" data-order-no="${escapeAttr(alimamaLookup.queriedOrderNos[0])}" ${state.alimamaDiagnoseLoading ? "disabled" : ""}>丢单/无补贴诊断</button>` : ""}
         </div>
         ${summaryLines.length ? `
@@ -15167,9 +15501,9 @@ function renderOrderLookupNotice() {
         </div>
         ${alimamaDiag.orderNo ? `<div class="alimama-card-sub">单号：${escapeHtml(alimamaDiag.orderNo)}</div>` : ""}
         <div class="alimama-card-toolbar">
-          <button class="mini-action primary" type="button" data-action="insert-alimama-cert" data-cert-source="diag">插入核验图</button>
+          ${diagSummary?.plainText ? `<button class="mini-action primary" type="button" data-action="fill-alimama-reply" data-summary-mode="diag-plain">填入纯摘要</button>` : ""}
+          <button class="mini-action outline" type="button" data-action="insert-alimama-cert" data-cert-source="diag">插入核验图</button>
           <button class="mini-action outline" type="button" data-action="preview-alimama-cert" data-cert-source="diag">预览核验图</button>
-          ${diagSummary?.plainText ? `<button class="mini-action outline" type="button" data-action="fill-alimama-reply" data-summary-mode="diag-plain">填入纯摘要</button>` : ""}
         </div>
         ${diagLines.length ? `
           <div class="alimama-summary-lines">
@@ -18308,18 +18642,17 @@ async function triggerAlimamaModalAction(payload = {}) {
   }
 }
 
-function buildAlimamaModalBodyHtml() {
-  const status = state.alimamaBridgeStatus || {};
-  const guard = state.taobaoBindGuardStatus || {};
-  const gSet = guard.settings || { enabled: true, sendReasonText: true, cooldownMinutes: 60, triggerMarkers: ["1e67c16aab15424eb6a8776443087c88.png"] };
-  const gStats = guard.stats || {};
-  const gLogs = Array.isArray(guard.recentLogs) ? guard.recentLogs.slice(0, 6) : [];
-  const prof = guard.prefixProfile || {};
-  const tbSummary = prof.taobao?.summaryLabel || "19位 [19:51*, 19:33*]";
-  const dySummary = prof.douyin?.summaryLabel || "19位 [19:69*, 19:50*]";
-  const jdSummary = prof.jd?.summaryLabel || "16/15位 [16:36*, 16:35*]";
-  const pddSummary = prof.pdd?.summaryLabel || "22位 连字符(6-15)";
-  const accounts = Array.isArray(status.accounts) ? status.accounts : [];
+function formatAlimamaGuardLogTime(rawAt) {
+  if (!rawAt) return "";
+  const date = new Date(rawAt);
+  if (Number.isNaN(date.getTime())) {
+    return String(rawAt).slice(11, 19);
+  }
+  const pad = (num) => String(num).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function buildAlimamaLiveHeaderHtml(status = {}) {
   const counts = status.counts || {};
   const modeLabels = {
     "win-uplink": "Windows 助手实时上报在线",
@@ -18329,18 +18662,143 @@ function buildAlimamaModalBodyHtml() {
   };
   const activeEngine = status.executionEngine || status.mode;
   return `
+    <div>
+      <strong>执行引擎：${escapeHtml(modeLabels[activeEngine] || modeLabels[status.mode] || "未连接")}</strong>
+      <span>在线 ${Number(counts.onlineCount || 0)}/${Number(counts.enabledCount || 0)} · Docker 已同步授权 ${Number(counts.dockerOnlineCount || 0)} 个${counts.sliderCount ? ` · ${counts.sliderCount} 个待手动滑块` : ""}</span>
+    </div>
+    <div class="order-lookup-notice-actions">
+      ${status.hasStreamWorker ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-sync-win">拉取Win授权</button>` : ""}
+      <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-docker">容器巡检</button>
+      <button class="mini-action" type="button" data-client-modal-action="alimama-check-all">全检</button>
+      <button class="mini-action primary" type="button" data-client-modal-action="alimama-open-console">独立查单台</button>
+    </div>
+  `;
+}
+
+const DEFAULT_GUARD_REPLY_TEMPLATE = "[随机表情]亲，刚为您通过淘宝 AI 核查到订单 {orderNo} 未绑定原因：{reason}\n-----[随机字符|5]-----\n如仍有疑问，请回复：人工 ~";
+
+function resolveAlimamaGuardReplyMode(gSet = {}) {
+  const mode = String(gSet?.replyMode || "").trim().toLowerCase();
+  if (mode === "text" || mode === "image" || mode === "both") return mode;
+  if (gSet?.sendCertImage === true) {
+    return gSet?.sendReasonText === false ? "image" : "both";
+  }
+  return "text";
+}
+
+function previewGuardReplyTemplateText(rawTpl = "") {
+  const emojis = ["📣", "🍒", "🌛", "🎁", "🌸", "✨", "🍀", "🎈", "🌷", "🌟", "🍓", "🔔", "🎀", "💐", "🌈"];
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const tpl = String(rawTpl || "").trim() || DEFAULT_GUARD_REPLY_TEMPLATE;
+  return tpl
+    .replace(/\{\{\s*orderNo\s*\}\}|\{orderNo\}/g, "3316980325203098686")
+    .replace(/\{\{\s*reason\s*\}\}|\{reason\}/g, "其他淘客通过淘礼金推广的订单")
+    .replace(/\[随机表情\]/g, () => emojis[Math.floor(Math.random() * emojis.length)])
+    .replace(/\[随机字符(?:\|(\d+))?\]/g, (_m, lenStr) => {
+      const count = Math.min(32, Math.max(1, Number(lenStr) || 5));
+      let out = "";
+      for (let i = 0; i < count; i += 1) {
+        out += chars[Math.floor(Math.random() * chars.length)];
+      }
+      return out;
+    });
+}
+
+function applyAlimamaReplyModeUI(mode = "text") {
+  const normalized = (mode === "image" || mode === "both") ? mode : "text";
+  const hiddenInput = $("guardReplyModeInput");
+  if (hiddenInput) hiddenInput.value = normalized;
+  if (el.toolModalBody) {
+    el.toolModalBody.querySelectorAll('[data-client-modal-action="alimama-set-reply-mode"]').forEach((btn) => {
+      btn.classList.toggle("is-primary", btn.dataset.mode === normalized);
+    });
+  }
+}
+
+function buildAlimamaGuardLiveHtml(guard = {}) {
+  const gStats = guard.stats || {};
+  const gLogs = Array.isArray(guard.recentLogs) ? guard.recentLogs.slice(0, 6) : [];
+  const prof = guard.prefixProfile || {};
+  const tbSummary = prof.taobao?.summaryLabel || "19位 [19:51*, 19:33*]";
+  const dySummary = prof.douyin?.summaryLabel || "19位 [19:69*, 19:50*]";
+  const jdSummary = prof.jd?.summaryLabel || "16/15位 [16:36*, 16:35*]";
+  const pddSummary = prof.pdd?.summaryLabel || "22位 连字符(6-15)";
+  const replyMode = resolveAlimamaGuardReplyMode(guard?.settings || {});
+  const retryLabel = replyMode === "image" ? "重发图" : (replyMode === "both" ? "重发图文" : "重发文字");
+  return `
+    <div class="bind-guard-prefixes">
+      <span>淘宝(${Number(prof.taobao?.sampledCount || 0)})：<b>${escapeHtml(tbSummary)}</b></span>
+      <span>抖音(${Number(prof.douyin?.sampledCount || 0)})：<b>${escapeHtml(dySummary)}</b></span>
+      <span>京东(${Number(prof.jd?.sampledCount || 0)})：<b>${escapeHtml(jdSummary)}</b> · 拼多多(${Number(prof.pdd?.sampledCount || 0)})：<b>${escapeHtml(pddSummary)}</b></span>
+      <span>累计图文 <b>${Number(gStats.sentImageCount || 0)}</b> 次 · 文字发送 <b>${Number(gStats.sentTextOnlyCount || 0)}</b> 次 · 拦截冷却 ${Number(gStats.skippedCooldownCount || 0)} · 跳过非淘宝 ${Number(gStats.skippedNonTaobaoCount || 0)}</span>
+    </div>
+    ${gLogs.length ? `
+      <div class="bind-guard-logs">
+        ${gLogs.map((item) => `
+          <div class="bind-guard-log-row is-${escapeAttr(item.status || "info")}">
+            <span>[${escapeHtml(formatAlimamaGuardLogTime(item.at))}] <b>${escapeHtml(item.contactName || "")}</b> ${item.orderNo ? `(${escapeHtml(item.orderNo)})` : ""}：${escapeHtml(item.detail || item.reason || item.status)}</span>
+            <span style="display:inline-flex;gap:8px;align-items:center;">
+              ${item.orderNo && item.contactId ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-retry" data-contact-id="${escapeAttr(item.contactId)}" data-contact-name="${escapeAttr(item.contactName || "")}" data-order-no="${escapeAttr(item.orderNo)}">${retryLabel}</button>` : ""}
+              ${item.imageUrl ? `<a href="${escapeAttr(item.imageUrl)}" target="_blank" rel="noopener noreferrer">查看发图</a>` : ""}
+            </span>
+          </div>
+        `).join("")}
+      </div>
+    ` : `<div class="muted" style="font-size:11.5px;">等待捕捉 1e67c16a... 绑定失败触发信号后自动展示流水。</div>`}
+  `;
+}
+
+function buildAlimamaAccountsLiveHtml(accounts = []) {
+  return accounts.length ? accounts.map((acc) => `
+    <div class="alimama-modal-acc-row">
+      <div>
+        <strong>${escapeHtml(acc.label || acc.mmNick || acc.id)}</strong>
+        <span class="muted"> · ${escapeHtml(acc.mmNick || acc.loginIdMask || acc.source)} · ${escapeHtml(acc.statusText || acc.status)}</span>
+      </div>
+      <div class="order-lookup-notice-actions">
+        <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-one" data-account-id="${escapeAttr(acc.id)}">检测</button>
+        ${acc.source !== "docker_cookie" ? `<button class="mini-action ${acc.status === "needs_slider" || acc.status === "expired" ? "primary" : "ghost"}" type="button" data-client-modal-action="alimama-open-login" data-account-id="${escapeAttr(acc.id)}">${acc.status === "needs_slider" ? "去滑块" : "打开窗口"}</button>` : ""}
+      </div>
+    </div>
+  `).join("") : `<p class="modal-hint">暂无在线淘宝联盟账号。请运行 Windows 版「淘宝联盟多号查单助手」并在设置中上报到本服务地址，或点击右上角“独立查单台”配置容器兜底 Cookie。</p>`;
+}
+
+function buildAlimamaPublicApiLiveHtml(status = {}) {
+  const ipv4Url = status.publicApiBaseUrl || "https://ai.444s.cn:8001";
+  const ipv6Url = status.publicApiIpv6Url || "https://ai.xmmhsj.cn:8001";
+  return `
+    <div class="bind-guard-box alimama-public-api-box">
+      <div class="order-ai-analysis-head">
+        <strong>外网反代 AI 查单 API（端口 ${Number(status.apiPort || 5179)}）</strong>
+      </div>
+      <div class="alimama-public-api-list">
+        <div class="alimama-public-api-row">
+          <span>IPv4：<code>${escapeHtml(ipv4Url)}</code></span>
+          <button class="alimama-preset-btn" type="button" data-copy="${escapeAttr(ipv4Url)}">复制</button>
+        </div>
+        <div class="alimama-public-api-row">
+          <span>IPv6：<code>${escapeHtml(ipv6Url)}</code></span>
+          <button class="alimama-preset-btn" type="button" data-copy="${escapeAttr(ipv6Url)}">复制</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function buildAlimamaModalBodyHtml() {
+  const status = state.alimamaBridgeStatus || {};
+  const guard = state.taobaoBindGuardStatus || {};
+  const gSet = guard.settings || { enabled: true, replyMode: "text", sendReasonText: true, sendCertImage: false, replyTemplate: DEFAULT_GUARD_REPLY_TEMPLATE, cooldownMinutes: 60, triggerMarkers: ["1e67c16aab15424eb6a8776443087c88.png"] };
+  const currentReplyMode = resolveAlimamaGuardReplyMode(gSet);
+  const currentTemplate = gSet.replyTemplate || guard.defaultReplyTemplate || DEFAULT_GUARD_REPLY_TEMPLATE;
+  const accounts = Array.isArray(status.accounts) ? status.accounts : [];
+  const ipv4Url = status.publicApiBaseUrl || "https://ai.444s.cn:8001";
+  const ipv6Url = status.publicApiIpv6Url || "https://ai.xmmhsj.cn:8001";
+  const dualUrl = `${ipv4Url},${ipv6Url}`;
+  return `
     <div class="operator-bridge-sheet">
-      <div class="user-edit-current">
-        <div>
-          <strong>执行引擎：${escapeHtml(modeLabels[activeEngine] || modeLabels[status.mode] || "未连接")}</strong>
-          <span>在线 ${Number(counts.onlineCount || 0)}/${Number(counts.enabledCount || 0)} · Docker 已同步授权 ${Number(counts.dockerOnlineCount || 0)} 个${counts.sliderCount ? ` · ${counts.sliderCount} 个待手动滑块` : ""}</span>
-        </div>
-        <div class="order-lookup-notice-actions">
-          ${status.hasStreamWorker ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-sync-win">拉取Win授权</button>` : ""}
-          <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-docker">容器巡检</button>
-          <button class="mini-action" type="button" data-client-modal-action="alimama-check-all">全检</button>
-          <button class="mini-action primary" type="button" data-client-modal-action="alimama-open-console">独立查单台</button>
-        </div>
+      <div class="user-edit-current" data-alimama-live="header">
+        ${buildAlimamaLiveHeaderHtml(status)}
       </div>
       <div class="bind-guard-switches" style="margin-bottom:8px;">
         <label class="check-inline">
@@ -18364,75 +18822,118 @@ function buildAlimamaModalBodyHtml() {
         <div class="bind-guard-switches">
           <label class="check-inline">
             <input id="guardEnabledToggle" type="checkbox" ${gSet.enabled !== false ? "checked" : ""} />
-            <span>开启失效图信号自动查单并发图</span>
+            <span>开启失效图信号自动查单回复</span>
           </label>
-          <label class="check-inline">
-            <input id="guardSendTextToggle" type="checkbox" ${gSet.sendReasonText !== false ? "checked" : ""} />
-            <span>同时发送文字原因说明</span>
-          </label>
+        </div>
+        <div class="modal-field" style="margin-top:6px;">
+          <label>自动回复方式（大促期间可随时切换）</label>
+          <input id="guardReplyModeInput" type="hidden" value="${escapeAttr(currentReplyMode)}" />
+          <div class="alimama-preset-row">
+            <button class="alimama-preset-btn ${currentReplyMode === "text" ? "is-primary" : ""}" type="button" data-client-modal-action="alimama-set-reply-mode" data-mode="text">仅文字回复</button>
+            <button class="alimama-preset-btn ${currentReplyMode === "image" ? "is-primary" : ""}" type="button" data-client-modal-action="alimama-set-reply-mode" data-mode="image">仅图片回复</button>
+            <button class="alimama-preset-btn ${currentReplyMode === "both" ? "is-primary" : ""}" type="button" data-client-modal-action="alimama-set-reply-mode" data-mode="both">图文都回复</button>
+          </div>
         </div>
         <div class="bind-guard-grid">
-          <label class="modal-field">
-            <span>防刷屏冷却（同单号/分钟）</span>
+          <div class="modal-field">
+            <label for="guardCooldownInput">防刷屏冷却（同单号/分钟）</label>
             <input id="guardCooldownInput" type="number" min="1" max="1440" value="${escapeAttr(gSet.cooldownMinutes || 60)}" />
-          </label>
-          <label class="modal-field">
-            <span>触发信标（失效图文件名/URL）</span>
+          </div>
+          <div class="modal-field">
+            <label for="guardMarkerInput">触发信标（失效图文件名/URL）</label>
             <input id="guardMarkerInput" type="text" value="${escapeAttr((gSet.triggerMarkers || []).join(", "))}" />
-          </label>
-        </div>
-        <div class="bind-guard-prefixes">
-          <span>淘宝(${Number(prof.taobao?.sampledCount || 0)})：<b>${escapeHtml(tbSummary)}</b></span>
-          <span>抖音(${Number(prof.douyin?.sampledCount || 0)})：<b>${escapeHtml(dySummary)}</b></span>
-          <span>京东(${Number(prof.jd?.sampledCount || 0)})：<b>${escapeHtml(jdSummary)}</b> · 拼多多(${Number(prof.pdd?.sampledCount || 0)})：<b>${escapeHtml(pddSummary)}</b></span>
-          <span>累计发图 <b>${Number(gStats.sentImageCount || 0)}</b> 次 · 拦截冷却 ${Number(gStats.skippedCooldownCount || 0)} · 跳过非淘宝 ${Number(gStats.skippedNonTaobaoCount || 0)}</span>
-        </div>
-        ${gLogs.length ? `
-          <div class="bind-guard-logs">
-            ${gLogs.map((item) => `
-              <div class="bind-guard-log-row is-${escapeAttr(item.status || "info")}">
-                <span>[${escapeHtml((item.at || "").slice(11, 19))}] <b>${escapeHtml(item.contactName || "")}</b> ${item.orderNo ? `(${escapeHtml(item.orderNo)})` : ""}：${escapeHtml(item.detail || item.reason || item.status)}</span>
-                <span style="display:inline-flex;gap:8px;align-items:center;">
-                  ${item.orderNo && item.contactId ? `<button class="mini-action ghost" type="button" data-client-modal-action="alimama-guard-retry" data-contact-id="${escapeAttr(item.contactId)}" data-contact-name="${escapeAttr(item.contactName || "")}" data-order-no="${escapeAttr(item.orderNo)}">重发图</button>` : ""}
-                  ${item.imageUrl ? `<a href="${escapeAttr(item.imageUrl)}" target="_blank" rel="noopener noreferrer">查看发图</a>` : ""}
-                </span>
-              </div>
-            `).join("")}
           </div>
-        ` : `<div class="muted" style="font-size:11.5px;">等待捕捉 1e67c16a... 绑定失败触发信号后自动展示流水。</div>`}
-      </div>
-      <div class="alimama-modal-accounts">
-        ${accounts.length ? accounts.map((acc) => `
-          <div class="alimama-modal-acc-row">
-            <div>
-              <strong>${escapeHtml(acc.label || acc.mmNick || acc.id)}</strong>
-              <span class="muted"> · ${escapeHtml(acc.mmNick || acc.loginIdMask || acc.source)} · ${escapeHtml(acc.statusText || acc.status)}</span>
-            </div>
-            <div class="order-lookup-notice-actions">
-              <button class="mini-action ghost" type="button" data-client-modal-action="alimama-check-one" data-account-id="${escapeAttr(acc.id)}">检测</button>
-              ${acc.source !== "docker_cookie" ? `<button class="mini-action ${acc.status === "needs_slider" || acc.status === "expired" ? "primary" : "ghost"}" type="button" data-client-modal-action="alimama-open-login" data-account-id="${escapeAttr(acc.id)}">${acc.status === "needs_slider" ? "去滑块" : "打开窗口"}</button>` : ""}
-            </div>
+        </div>
+        <div class="modal-field" style="margin-top:8px;">
+          <label for="guardReplyTemplateInput">自动回复文字模板（支持变量 <code>{orderNo}</code>、<code>{reason}</code>，指令 <code>[随机表情]</code>、<code>[随机字符|5]</code>）</label>
+          <textarea id="guardReplyTemplateInput" class="bind-guard-template-input" rows="4" spellcheck="false">${escapeHtml(currentTemplate)}</textarea>
+          <div class="alimama-preset-row">
+            <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-insert-template-token" data-token="[随机表情]">插 [随机表情]</button>
+            <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-insert-template-token" data-token="[随机字符|5]">插 [随机字符|5]</button>
+            <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-insert-template-token" data-token="{orderNo}">插 {orderNo}</button>
+            <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-insert-template-token" data-token="{reason}">插 {reason}</button>
+            <button class="alimama-preset-btn is-primary" type="button" data-client-modal-action="alimama-preview-template">预览随机效果</button>
+            <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-reset-template">恢复默认</button>
           </div>
-        `).join("") : `<p class="modal-hint">暂无在线淘宝联盟账号。请运行 Windows 版「淘宝联盟多号查单助手」并在设置中上报到本服务地址，或点击右上角“独立查单台”配置容器兜底 Cookie。</p>`}
+          <div id="guardTemplatePreview" class="bind-guard-template-preview" hidden></div>
+        </div>
+        <div data-alimama-live="guard">
+          ${buildAlimamaGuardLiveHtml(guard)}
+        </div>
       </div>
-      <label class="modal-field">
-        <span>本机 Windows 助手直连地址（同机部署时生效）</span>
+      <div class="alimama-modal-accounts" data-alimama-live="accounts">
+        ${buildAlimamaAccountsLiveHtml(accounts)}
+      </div>
+      <div data-alimama-live="public-api">
+        ${buildAlimamaPublicApiLiveHtml(status)}
+      </div>
+      <div class="modal-field">
+        <label for="alimamaLocalHelperUrlInput">AI 查单直连 / 外网 API 地址（支持多个地址逗号分隔，自动 IPv4 → IPv6 容灾）</label>
         <input id="alimamaLocalHelperUrlInput" type="text" value="${escapeAttr(status.localHelperUrl || "http://127.0.0.1:18765")}" />
-      </label>
-      <label class="modal-field">
-        <span>桥接密钥 bridgeKey（可选，留空保持不变）</span>
-        <input id="alimamaBridgeKeyInput" type="password" placeholder="${status.bridgeKeyConfigured ? "已设置密钥，留空表示不修改" : "可选：与 Win 助手上填写的密钥一致"}" />
-      </label>
+        <div class="alimama-preset-row">
+          <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-fill-helper-url" data-url="${escapeAttr(ipv4Url)}">一键填 IPv4</button>
+          <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-fill-helper-url" data-url="${escapeAttr(ipv6Url)}">一键填 IPv6</button>
+          <button class="alimama-preset-btn is-primary" type="button" data-client-modal-action="alimama-fill-helper-url" data-url="${escapeAttr(dualUrl)}">一键填双栈容灾</button>
+          <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-fill-helper-url" data-url="http://127.0.0.1:18765">一键填本机 18765</button>
+        </div>
+      </div>
+      <div class="modal-field">
+        <label for="alimamaBridgeKeyInput">桥接密钥 bridgeKey（可选，留空保持不变）</label>
+        <input id="alimamaBridgeKeyInput" type="text" autocomplete="off" placeholder="${status.bridgeKeyConfigured ? "已设置密钥，留空表示不修改；或点击下方生成新密钥" : "可选：与 Win 助手上填写的密钥一致"}" />
+        <div class="alimama-preset-row">
+          <button class="alimama-preset-btn is-primary" type="button" data-client-modal-action="alimama-gen-bridge-key">生成随机密钥并复制</button>
+          <button class="alimama-preset-btn" type="button" data-client-modal-action="alimama-copy-bridge-key">复制当前输入密钥</button>
+        </div>
+      </div>
     </div>
   `;
 }
 
 function renderAlimamaBridgeModalBody() {
   if (state.activeModal?.type !== "alimama-bridge" || !el.toolModalBody) return;
-  el.toolModalBody.innerHTML = buildAlimamaModalBodyHtml();
+  const status = state.alimamaBridgeStatus || {};
+  const guard = state.taobaoBindGuardStatus || {};
+  const gSet = guard.settings || { enabled: true, replyMode: "text", sendReasonText: true, sendCertImage: false, replyTemplate: DEFAULT_GUARD_REPLY_TEMPLATE, cooldownMinutes: 60, triggerMarkers: ["1e67c16aab15424eb6a8776443087c88.png"] };
+  const headerEl = el.toolModalBody.querySelector('[data-alimama-live="header"]');
+  const guardEl = el.toolModalBody.querySelector('[data-alimama-live="guard"]');
+  const accountsEl = el.toolModalBody.querySelector('[data-alimama-live="accounts"]');
+  const publicApiEl = el.toolModalBody.querySelector('[data-alimama-live="public-api"]');
+  if (!headerEl || !guardEl || !accountsEl || !publicApiEl) {
+    el.toolModalBody.innerHTML = buildAlimamaModalBodyHtml();
+    return;
+  }
+  headerEl.innerHTML = buildAlimamaLiveHeaderHtml(status);
+  const prevLogs = guardEl.querySelector(".bind-guard-logs");
+  const prevScrollTop = prevLogs ? prevLogs.scrollTop : 0;
+  guardEl.innerHTML = buildAlimamaGuardLiveHtml(guard);
+  const nextLogs = guardEl.querySelector(".bind-guard-logs");
+  if (nextLogs && prevScrollTop > 0) nextLogs.scrollTop = prevScrollTop;
+  accountsEl.innerHTML = buildAlimamaAccountsLiveHtml(Array.isArray(status.accounts) ? status.accounts : []);
+  publicApiEl.innerHTML = buildAlimamaPublicApiLiveHtml(status);
+
+  // 仅在用户尚未改动表单且当前没有聚焦输入框时，同步一次最新服务端配置
+  const activeEl = document.activeElement;
+  if (!state.alimamaModalDirty && (!activeEl || !el.toolModalBody.contains(activeEl))) {
+    const helperUrlEl = $("alimamaLocalHelperUrlInput");
+    if (helperUrlEl && status.localHelperUrl) helperUrlEl.value = status.localHelperUrl;
+    const preferDockerEl = $("alimamaPreferDockerToggle");
+    if (preferDockerEl) preferDockerEl.checked = status.preferDockerLookup !== false;
+    const keepAliveEl = $("alimamaDockerKeepAliveToggle");
+    if (keepAliveEl) keepAliveEl.checked = status.dockerKeepAliveEnabled !== false;
+    const guardEnabledEl = $("guardEnabledToggle");
+    if (guardEnabledEl) guardEnabledEl.checked = gSet.enabled !== false;
+    applyAlimamaReplyModeUI(resolveAlimamaGuardReplyMode(gSet));
+    const replyTplEl = $("guardReplyTemplateInput");
+    if (replyTplEl) replyTplEl.value = gSet.replyTemplate || guard.defaultReplyTemplate || DEFAULT_GUARD_REPLY_TEMPLATE;
+    const cooldownEl = $("guardCooldownInput");
+    if (cooldownEl) cooldownEl.value = String(gSet.cooldownMinutes || 60);
+    const markerEl = $("guardMarkerInput");
+    if (markerEl) markerEl.value = (gSet.triggerMarkers || []).join(", ");
+  }
 }
 
 function showAlimamaBridgeModal() {
+  state.alimamaModalDirty = false;
   loadAlimamaBridgeStatus({ probeLocal: true, silent: true });
   loadTaobaoBindGuardStatus({ silent: true });
   openToolModal({
@@ -18447,7 +18948,8 @@ function showAlimamaBridgeModal() {
       const preferDockerLookup = $("alimamaPreferDockerToggle") ? Boolean($("alimamaPreferDockerToggle").checked) : true;
       const dockerKeepAliveEnabled = $("alimamaDockerKeepAliveToggle") ? Boolean($("alimamaDockerKeepAliveToggle").checked) : true;
       const guardEnabled = Boolean($("guardEnabledToggle")?.checked);
-      const sendReasonText = Boolean($("guardSendTextToggle")?.checked);
+      const replyMode = $("guardReplyModeInput")?.value || "text";
+      const replyTemplate = $("guardReplyTemplateInput")?.value?.trim() || "";
       const cooldownMinutes = Math.max(1, Number($("guardCooldownInput")?.value || 60));
       const triggerMarkers = String($("guardMarkerInput")?.value || "")
         .split(/[,，\s]+/)
@@ -18470,7 +18972,8 @@ function showAlimamaBridgeModal() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               enabled: guardEnabled,
-              sendReasonText,
+              replyMode,
+              ...(replyTemplate ? { replyTemplate } : {}),
               cooldownMinutes,
               ...(triggerMarkers.length ? { triggerMarkers } : {})
             })

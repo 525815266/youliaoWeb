@@ -364,14 +364,42 @@
           <input id="cfgDockerKeepAliveInterval" type="number" min="3" max="60" value="9" style="width:90px;" />
         </label>
       </div>
-      <label>
-        <span class="muted">本机 Windows 助手直连地址（同机部署时生效）</span>
-        <input id="cfgLocalHelperUrl" type="text" placeholder="http://127.0.0.1:18765" />
-      </label>
-      <label>
-        <span class="muted">桥接鉴权密钥（可选，与 Win 助手上填的 bridgeKey 一致）</span>
-        <input id="cfgBridgeKey" type="password" placeholder="留空表示不修改现有密钥" />
-      </label>
+      <style>
+        #configModal .cfg-field { display: grid; gap: 6px; margin-bottom: 12px; }
+        #configModal .cfg-field label { font-size: 12px; color: var(--muted); }
+        #configModal .preset-row { display: flex; flex-wrap: wrap; gap: 6px; user-select: none; -webkit-user-select: none; }
+        #configModal .preset-btn {
+          padding: 4px 10px;
+          border-radius: 999px;
+          border: 1px solid #cbd5e1;
+          background: #f8fafc;
+          color: #1e293b;
+          font-size: 12px;
+          cursor: pointer;
+          user-select: none;
+          -webkit-user-select: none;
+        }
+        #configModal .preset-btn:hover { background: #eff6ff; border-color: #2563eb; color: #1d4ed8; }
+        #configModal .preset-btn.is-primary { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }
+      </style>
+      <div class="cfg-field">
+        <label class="muted" for="cfgLocalHelperUrl">AI 查单直连 / 外网反代地址（支持逗号分隔多个，自动 IPv4 → IPv6 容灾）</label>
+        <input id="cfgLocalHelperUrl" type="text" placeholder="https://ai.444s.cn:8001,https://ai.xmmhsj.cn:8001 或 http://127.0.0.1:18765" />
+        <div class="preset-row">
+          <button type="button" class="preset-btn" data-cfg-fill-url="https://ai.444s.cn:8001">一键填 IPv4</button>
+          <button type="button" class="preset-btn" data-cfg-fill-url="https://ai.xmmhsj.cn:8001">一键填 IPv6</button>
+          <button type="button" class="preset-btn is-primary" data-cfg-fill-url="https://ai.444s.cn:8001,https://ai.xmmhsj.cn:8001">一键填双栈容灾</button>
+          <button type="button" class="preset-btn" data-cfg-fill-url="http://127.0.0.1:18765">一键填本机 18765</button>
+        </div>
+      </div>
+      <div class="cfg-field">
+        <label class="muted" for="cfgBridgeKey">桥接鉴权密钥（可选，与 Win 助手上填的 bridgeKey 一致）</label>
+        <input id="cfgBridgeKey" type="text" autocomplete="off" placeholder="留空表示不修改现有密钥；或点击下方生成新密钥" />
+        <div class="preset-row">
+          <button type="button" class="preset-btn is-primary" id="cfgGenBridgeKeyBtn">生成随机密钥并复制</button>
+          <button type="button" class="preset-btn" id="cfgCopyBridgeKeyBtn">复制当前密钥</button>
+        </div>
+      </div>
       <div style="border-top:1px solid #e2e8f0;padding-top:10px;">
         <div class="card-head">
           <h2 style="font-size:13px;">容器端应急 Cookie 兜底账号（Win 助手不在线时使用）</h2>

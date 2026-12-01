@@ -323,7 +323,7 @@ test("image upload does not submit an unavailable CDN URL or retry through the b
   let serverResponse;
   const config = { qnDomain: "https://qiniu.yunsert.com" };
   const server = vm.createContext({
-    Buffer, CHAT_IMAGE_UPLOAD_BUDGET_MS: 20000, CHAT_IMAGE_UPLOAD_ATTEMPT_MS: 6500,
+    Buffer, CHAT_IMAGE_UPLOAD_BUDGET_MS: 45000, CHAT_IMAGE_UPLOAD_ATTEMPT_MS: 18000,
     readBody: async () => Buffer.from(JSON.stringify({ config, objectKey: "test.jpg", base64: "aW1hZ2U=" })),
     sendJson: (_, status, payload) => { serverResponse = { status, payload }; },
     extractUploadEndpoint: () => "https://up-z0.qiniup.com/", firstNonEmpty: (...items) => items.find(Boolean),
@@ -342,7 +342,7 @@ test("image upload does not submit an unavailable CDN URL or retry through the b
   const browserSource = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
   const uploads = [];
   const browser = vm.createContext({
-    IMAGE_CONFIG_TIMEOUT_MS: 6000, LOCAL_IMAGE_UPLOAD_TIMEOUT_MS: 27000,
+    IMAGE_CONFIG_TIMEOUT_MS: 6000, LOCAL_IMAGE_UPLOAD_TIMEOUT_MS: 52000,
     prepareImageForUpload: async (file) => file, createOssUploadFileName: () => "test.jpg",
     setSendingStage: () => {}, api: async () => ({ success: true, data: config }),
     getData: (payload) => payload.data, extractUploadEndpoint: server.extractUploadEndpoint,
@@ -350,7 +350,7 @@ test("image upload does not submit an unavailable CDN URL or retry through the b
     log: () => {}, summarize: (item) => item, parsePayload: JSON.parse, getMessage: (item) => item.message,
     fetchWithTimeout: async (url, _options, timeout, _label, consume) => {
       uploads.push(url);
-      assert.equal(timeout, 27000);
+      assert.equal(timeout, 52000);
       return consume({ ok: false, text: async () => JSON.stringify(serverResponse.payload) });
     }
   });
@@ -359,6 +359,217 @@ test("image upload does not submit an unavailable CDN URL or retry through the b
   vm.runInContext(browserSource.slice(uploadStart, uploadEnd), browser);
   await assert.rejects(browser.uploadChatImage({ name: "test.jpg", type: "image/jpeg" }, 42), /外网地址暂不可读取/);
   assert.deepEqual(uploads, ["/local/oss-upload"]);
+});
+
+test("oss-uploader recovers Qiniu object when upload timeout happens after persistence", async (t) => {
+  const http = require("node:http");
+  const { uploadOssWithFailover } = require("../lib/oss-uploader");
+  const openSockets = new Set();
+  const hungServer = http.createServer((req) => {
+    req.resume();
+    // Simulate Qiniu receiving body cleanly then stalling before sending HTTP 200
+  });
+  hungServer.on("connection", (sock) => {
+    openSockets.add(sock);
+    sock.once("close", () => openSockets.delete(sock));
+  });
+  await new Promise((resolve) => hungServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const sock of openSockets) sock.destroy();
+    hungServer.close();
+  });
+
+  const url = `http://127.0.0.1:${hungServer.address().port}/`;
+  let verifiedKey = "";
+  const result = await uploadOssWithFailover({
+    primaryEndpoint: url,
+    endpointsOverride: [url],
+    config: { qnToken: "tok-timeout-recover" },
+    objectKey: "recovered.jpg",
+    fileName: "recovered.jpg",
+    contentType: "image/jpeg",
+    buffer: Buffer.from("JPEGDATA"),
+    attemptTimeoutMs: 180,
+    totalTimeoutMs: 2500,
+    verifyExistingUrl: async (key) => {
+      verifiedKey = key;
+      return true;
+    }
+  });
+  assert.equal(verifiedKey, "recovered.jpg");
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 200);
+  assert.equal(result.publicUrlVerified, true);
+  assert.match(result.text, /recoveredAfterTimeout/);
+});
+
+test("handleOssVerify blocks SSRF targets and returns WeChat-compatible HTTP URL only when warmed", async () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
+  const start = serverSource.indexOf("async function handleOssVerify(");
+  const end = serverSource.indexOf("\nasync function handleOssUpload(", start);
+  assert.ok(start >= 0 && end > start);
+
+  let warmResult = true;
+  let lastReply = null;
+  let captured = null;
+  let nextBody = {};
+  const ctx = vm.createContext({
+    Buffer,
+    readBody: async () => Buffer.from(JSON.stringify(nextBody)),
+    sendJson: (_, status, payload) => { lastReply = { status, payload }; },
+    assertSafeExternalTarget: async (rawUrl) => {
+      if (/127\.0\.0\.1/.test(rawUrl)) throw new Error("Blocked internal address");
+      return new URL(rawUrl);
+    },
+    warmUpOssPublicUrl: async () => warmResult,
+    toWeChatCompatibleOssUrl: (rawUrl) => rawUrl.replace(/^https:\/\/qiniu\.yunsert\.com/i, "http://qiniu.yunsert.com"),
+    captureApi: (entry) => { captured = entry; }
+  });
+  vm.runInContext(serverSource.slice(start, end), ctx);
+
+  nextBody = { url: "http://127.0.0.1:8080/secret.jpg", objectKey: "secret.jpg" };
+  await ctx.handleOssVerify({ method: "POST", url: "/local/oss-verify" }, {});
+  assert.equal(lastReply.status, 400);
+  assert.match(lastReply.payload.message, /Blocked internal/);
+
+  warmResult = false;
+  nextBody = { url: "https://qiniu.yunsert.com/abc.jpg", objectKey: "abc.jpg", endpointHost: "up-z0.qiniup.com" };
+  await ctx.handleOssVerify({ method: "POST", url: "/local/oss-verify" }, {});
+  assert.equal(lastReply.status, 502);
+  assert.equal(lastReply.payload.warmed, false);
+  assert.equal(lastReply.payload.url, "");
+
+  warmResult = true;
+  await ctx.handleOssVerify({ method: "POST", url: "/local/oss-verify" }, {});
+  assert.equal(lastReply.status, 200);
+  assert.equal(lastReply.payload.warmed, true);
+  assert.equal(lastReply.payload.url, "http://qiniu.yunsert.com/abc.jpg");
+  assert.equal(captured.status, 200);
+});
+
+test("browser direct Qiniu upload verifies CDN via /local/oss-verify, fast-fails 451, never submits unverified CDN, and falls back to proxy on network error", async () => {
+  const browserSource = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
+  const uploadStart = browserSource.indexOf("async function uploadChatImage(");
+  const uploadEnd = browserSource.indexOf("\nfunction fileToBase64(", uploadStart);
+  assert.ok(uploadStart >= 0 && uploadEnd > uploadStart);
+
+  const qiniuConfig = {
+    qnToken: "valid-qn-token",
+    qnRegionUrl: "https://upload.qiniup.com",
+    qnDomain: "https://qiniu.yunsert.com"
+  };
+
+  let xhrMode = "ok";
+  let xhrTarget = "";
+  let verifyResponse = {
+    ok: true,
+    status: 200,
+    payload: { success: true, warmed: true, url: "http://qiniu.yunsert.com/test.jpg" }
+  };
+  let proxyResponse = {
+    ok: true,
+    status: 200,
+    payload: { success: true, warmed: true, url: "http://qiniu.yunsert.com/proxy-test.jpg" }
+  };
+  let fetchedUrls = [];
+  let stages = [];
+
+  class MockFormData {
+    constructor() { this.fields = []; }
+    append(k, v, name) { this.fields.push([k, v, name]); }
+  }
+  class MockXHR {
+    constructor() {
+      this.upload = {};
+      this.status = 0;
+      this.responseText = "";
+    }
+    open(_method, url) { xhrTarget = url; }
+    abort() {}
+    send() {
+      setTimeout(() => {
+        if (xhrMode === "network_error") {
+          this.onerror?.(new Error("network"));
+          return;
+        }
+        if (xhrMode === "451") {
+          this.status = 451;
+          this.responseText = "<Message>account is arrears, recharge</Message>";
+          this.onload?.();
+          return;
+        }
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
+        this.upload.onload?.();
+        this.status = 200;
+        this.responseText = '{"hash":"h","key":"test.jpg"}';
+        this.onload?.();
+      }, 10);
+    }
+  }
+
+  const browser = vm.createContext({
+    FormData: MockFormData,
+    XMLHttpRequest: MockXHR,
+    setTimeout,
+    clearTimeout,
+    IMAGE_CONFIG_TIMEOUT_MS: 6000,
+    LOCAL_IMAGE_UPLOAD_TIMEOUT_MS: 52000,
+    DIRECT_IMAGE_UPLOAD_ATTEMPT_MS: 20000,
+    DIRECT_IMAGE_UPLOAD_STALL_MS: 12000,
+    OSS_VERIFY_TIMEOUT_MS: 10000,
+    prepareImageForUpload: async (file) => file,
+    createOssUploadFileName: () => "test.jpg",
+    setSendingStage: (s) => { stages.push(s); },
+    api: async () => ({ success: true, data: qiniuConfig }),
+    getData: (payload) => payload.data,
+    extractUploadEndpoint: () => "https://upload.qiniup.com/",
+    buildOssObjectKey: (_, name) => name,
+    fileToBase64: async () => "aW1hZ2U=",
+    log: () => {},
+    summarize: (item) => item,
+    parsePayload: (t) => { try { return JSON.parse(t); } catch { return t; } },
+    getMessage: (item) => item?.message || "",
+    fetchWithTimeout: async (url, _options, _timeout, _label, consume) => {
+      fetchedUrls.push(url);
+      if (url === "/local/oss-verify") {
+        return consume({ ok: verifyResponse.ok, text: async () => JSON.stringify(verifyResponse.payload) });
+      }
+      return consume({ ok: proxyResponse.ok, text: async () => JSON.stringify(proxyResponse.payload) });
+    }
+  });
+  vm.runInContext(browserSource.slice(uploadStart, uploadEnd), browser);
+
+  const file = { name: "test.jpg", type: "image/jpeg", size: 100 };
+
+  // Case 1: Happy direct upload + verify
+  const okUrl = await browser.uploadChatImage(file, 42);
+  assert.equal(xhrTarget, "https://up-z0.qiniup.com/");
+  assert.equal(okUrl, "http://qiniu.yunsert.com/test.jpg");
+  assert.deepEqual(fetchedUrls, ["/local/oss-verify"]);
+  assert.ok(stages.some((s) => /50%/.test(s)));
+
+  // Case 2: Unwarmed CDN after direct upload does NOT submit URL or fall back to proxy
+  fetchedUrls = [];
+  verifyResponse = {
+    ok: false,
+    status: 502,
+    payload: { success: false, warmed: false, url: "", message: "图片已上传，但外网地址暂不可读取，未提交给客户" }
+  };
+  await assert.rejects(browser.uploadChatImage(file, 42), /外网地址暂不可读取/);
+  assert.deepEqual(fetchedUrls, ["/local/oss-verify"]);
+
+  // Case 3: HTTP 451 billing arrears fast-fails immediately without verify or proxy
+  fetchedUrls = [];
+  xhrMode = "451";
+  await assert.rejects(browser.uploadChatImage(file, 42), /欠费/);
+  assert.deepEqual(fetchedUrls, []);
+
+  // Case 4: XHR network error falls back once to /local/oss-upload
+  fetchedUrls = [];
+  xhrMode = "network_error";
+  const fallbackUrl = await browser.uploadChatImage(file, 42);
+  assert.equal(fallbackUrl, "http://qiniu.yunsert.com/proxy-test.jpg");
+  assert.deepEqual(fetchedUrls, ["/local/oss-upload"]);
 });
 
 test("image submission requires a business acknowledgement and retains the original contact on a switch", async () => {

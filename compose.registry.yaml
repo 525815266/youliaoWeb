@@ -5,9 +5,14 @@ services:
     restart: unless-stopped
     ports:
       - "${WEB_PORT:-5177}:5177"
+      - "${ALIMAMA_API_PORT:-5179}:${ALIMAMA_API_PORT:-5179}"
     environment:
       NODE_ENV: production
       PORT: "5177"
+      ALIMAMA_API_PORT: ${ALIMAMA_API_PORT:-5179}
+      ALIMAMA_PUBLIC_BASE_URL: ${ALIMAMA_PUBLIC_BASE_URL:-}
+      ALIMAMA_PUBLIC_IPV6_URL: ${ALIMAMA_PUBLIC_IPV6_URL:-}
+      TZ: Asia/Shanghai
       YOUCHAT_API_BASE: ${YOUCHAT_API_BASE:-http://host.docker.internal:18080/api}
       YOUCHAT_BROWSER_API_BASE: ${YOUCHAT_BROWSER_API_BASE:-http://192.168.9.83:18080/api}
       YOUCHAT_AI_BASE: ${YOUCHAT_AI_BASE:-}
@@ -22,6 +27,8 @@ services:
       YOUCHAT_CONFIG_REPAIR_WAIT_MS: ${YOUCHAT_CONFIG_REPAIR_WAIT_MS:-45000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - net_mtu1400
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -42,3 +49,9 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  net_mtu1400:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"

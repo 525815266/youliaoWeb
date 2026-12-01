@@ -140,18 +140,32 @@ function createDefaultConfig() {
     closeToTray: true,
     uplinkTargets: [
       {
-        id: "local-youchat",
-        label: "本机悠聊服务 (127.0.0.1:5177)",
-        url: "http://127.0.0.1:5177",
+        id: "public-ai-ipv4",
+        label: "外网 AI 查单 IPv4 (ai.444s.cn:8001)",
+        url: "https://ai.444s.cn:8001",
         bridgeKey: "",
         enabled: true
       },
       {
+        id: "public-ai-ipv6",
+        label: "外网 AI 查单 IPv6 (ai.xmmhsj.cn:8001)",
+        url: "https://ai.xmmhsj.cn:8001",
+        bridgeKey: "",
+        enabled: false
+      },
+      {
         id: "fnos-youchat-primary",
-        label: "飞牛悠聊第一套 (192.168.9.83:5177)",
+        label: "内网飞牛第一套 (192.168.9.83:5177)",
         url: "http://192.168.9.83:5177",
         bridgeKey: "",
-        enabled: true
+        enabled: false
+      },
+      {
+        id: "local-youchat",
+        label: "本机悠聊服务 (127.0.0.1:5177)",
+        url: "http://127.0.0.1:5177",
+        bridgeKey: "",
+        enabled: false
       }
     ],
     accounts: []

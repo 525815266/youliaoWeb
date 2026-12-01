@@ -555,6 +555,7 @@ test("taobao-bind-guard distinguishes Taobao 51* vs Douyin 69*, auto-replies wit
       return { success: true };
     }
   });
+  guardWithUnbound.saveSettings({ sendCertImage: true });
 
   const tbRes = await guardWithUnbound.inspectContactMessages(
     { id: "c-tb", nickName: "菜狗裹裹", userName: "wx_tb", accountId: "2" },
@@ -959,7 +960,8 @@ test("multi-platform order sampling, length+prefix gating, invalid-order veto, m
   assert.equal(queryCalls, 1);
   assert.equal(sentMessages.length, 0);
 
-  // 4. Bounded error retry: transient OSS timeout backs off and halts permanently after 2 failures
+  // 4. Bounded error retry: when sendReasonText is off, transient OSS timeout backs off and halts permanently after 2 failures
+  guard.saveSettings({ sendReasonText: false, sendCertImage: true });
   simulateInvalidOrderOn19 = false;
   simulateUploadError = true;
   const errMsgs = [
@@ -1044,6 +1046,7 @@ test("taobao-bind-guard resolves Taobao 3316* vs Meituan 3301* hierarchical conf
   assert.equal(mt3301.platformKey, "meituan");
 
   // Exact 兔小姐 trigger replays cleanly -> queries Alimama & sends card + sanitized reply (zero standalone "联盟")
+  guard.saveSettings({ sendCertImage: true });
   const res = await guard.inspectContactMessages(
     { id: "5765", nickName: "兔小姐", userName: "wx_tu", accountId: "2" },
     [
@@ -1070,6 +1073,320 @@ test("taobao-bind-guard resolves Taobao 3316* vs Meituan 3301* hierarchical conf
   coldGuard.recordObservedOrders("meituan", ["3301677263634632973", "3301680062935323547", "3301680382024907409", "3301681013634632973"]);
   assert.equal(coldGuard.classifyCandidateOrder("3316609058041008869").isTaobao, true);
   assert.equal(coldGuard.classifyCandidateOrder("3301677263634632973").platformKey, "meituan");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("taobao-bind-guard degrades gracefully to text-only diagnosis when OSS upload or cert render fails", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bind-guard-fallback-"));
+  const sentMessages = [];
+  const clockMs = Date.UTC(2026, 11, 1, 1, 7, 0);
+
+  const mockBridge = {
+    async queryOrders({ orderNos }) {
+      const no = orderNos[0];
+      return {
+        orders: [],
+        summary: {
+          invalidOrderNo: false,
+          lines: [{ orderNo: no, state: "lost_reason", reason: "其他淘客通过淘礼金推广的订单" }]
+        }
+      };
+    },
+    async renderCertCard({ targetOrderNo }) {
+      if (targetOrderNo === "5127895008008072999") {
+        throw new Error("canvas render crashed");
+      }
+      return { dataUrl: "data:image/jpeg;base64,ZmFrZWRhdGE=", mimeType: "image/jpeg" };
+    }
+  };
+
+  const guard = createTaobaoBindGuard({
+    configFile: path.join(tmpDir, "guard.json"),
+    alimamaBridge: mockBridge,
+    imageSendDelayMs: 0,
+    now: () => new Date(clockMs),
+    uploadChatImage: async () => {
+      throw new Error("OSS upload timed out after 7s");
+    },
+    sendChatMessage: async (msg) => {
+      sentMessages.push(msg);
+      return { success: true };
+    }
+  });
+  guard.saveSettings({ sendCertImage: true });
+
+  // Case 1: OSS timeout still sends clean text-only diagnosis without promising a non-existent image
+  const resOssFail = await guard.inspectContactMessages(
+    { id: "1796", nickName: "😄", userName: "wx_1796", accountId: "2" },
+    [
+      { msgId: "o1", direction: "incoming", msgSource: "0", content: "3317042893026082378", sortTime: clockMs - 5 * 60000 },
+      { msgId: "o2", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(resOssFail.results[0].handled, true);
+  assert.equal(resOssFail.results[0].status, "sent_text_only");
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].contentType, 0);
+  assert.ok(sentMessages[0].content.includes("其他淘客通过淘礼金推广的订单"));
+  assert.equal(sentMessages[0].content.includes("下方诊断"), false);
+
+  // Case 2: Card render failure also sends text-only diagnosis
+  const resRenderFail = await guard.inspectContactMessages(
+    { id: "1797", nickName: "测试", userName: "wx_1797", accountId: "2" },
+    [
+      { msgId: "r1", direction: "incoming", msgSource: "0", content: "5127895008008072999", sortTime: clockMs - 5 * 60000 },
+      { msgId: "r2", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(resRenderFail.results[0].handled, true);
+  assert.equal(resRenderFail.results[0].status, "sent_text_only");
+  assert.equal(sentMessages.length, 2);
+  assert.equal(guard.getStatus().stats.sentTextOnlyCount, 2);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("alimama-bridge verifyBridgeAuth accepts X-Alimama-Bridge-Key, Bearer token, and query bridgeKey", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-auth-"));
+  const bridge = createAlimamaBridge({
+    configFile: path.join(tmpDir, "alimama-bridge.json"),
+    apiPort: 5179,
+    publicApiBaseUrl: "https://ali.example.com"
+  });
+  bridge.saveConfig({ bridgeKey: "secret-key-123" });
+
+  assert.equal(bridge.verifyBridgeAuth({ headers: {} }, new URL("http://localhost:5179/local/alimama/status")).ok, false);
+  assert.equal(bridge.verifyBridgeAuth({ headers: { "x-alimama-bridge-key": "secret-key-123" } }, new URL("http://localhost:5179/local/alimama/status")).ok, true);
+  assert.equal(bridge.verifyBridgeAuth({ headers: { authorization: "Bearer secret-key-123" } }, new URL("http://localhost:5179/api/accounts")).ok, true);
+  assert.equal(bridge.verifyBridgeAuth({ headers: {} }, new URL("http://localhost:5179/api/accounts?bridgeKey=secret-key-123")).ok, true);
+
+  const status = bridge.getStatus();
+  assert.equal(status.apiPort, 5179);
+  assert.equal(status.publicApiBaseUrl, "https://ali.example.com");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("alimama-bridge supports dual-stack public URL list failover (IPv4 -> IPv6) with bridgeKey", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-failover-"));
+  const seenCalls = [];
+  const bridge = createAlimamaBridge({
+    configFile: path.join(tmpDir, "alimama-bridge.json"),
+    apiPort: 5179,
+    publicApiBaseUrl: "https://ai.444s.cn:8001",
+    publicApiIpv6Url: "https://ai.xmmhsj.cn:8001",
+    fetchImpl: async (url, init = {}) => {
+      seenCalls.push({ url, key: init?.headers?.["x-alimama-bridge-key"] || "" });
+      if (url.startsWith("https://ai.444s.cn:8001")) {
+        throw new Error("IPv4 unreachable");
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({
+            success: true,
+            source: "docker_cookie",
+            orders: [{ orderNo: "5127895008008072111", title: "测试商品", amount: "39.90" }]
+          });
+        },
+        async json() {
+          return {
+            success: true,
+            accounts: [{ id: "acc-1", label: "云秘优选", status: "online" }]
+          };
+        }
+      };
+    }
+  });
+
+  bridge.saveConfig({
+    localHelperUrl: "https://ai.444s.cn:8001, https://ai.xmmhsj.cn:8001",
+    bridgeKey: "dual-key-99"
+  });
+  assert.equal(bridge.getStatus().localHelperUrl, "https://ai.444s.cn:8001,https://ai.xmmhsj.cn:8001");
+  assert.equal(bridge.getStatus().publicApiIpv6Url, "https://ai.xmmhsj.cn:8001");
+
+  const probed = await bridge.getStatusAsync({ probeLocal: true });
+  assert.equal(probed.localDirectOnline, true);
+  assert.equal(probed.activeHelperUrl, "https://ai.xmmhsj.cn:8001");
+
+  const queried = await bridge.queryOrders({ orderNo: "5127895008008072111" });
+  assert.equal(queried.orders.length, 1);
+  assert.ok(seenCalls.some((c) => c.url === "https://ai.xmmhsj.cn:8001/api/orders/query" && c.key === "dual-key-99"));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("taobao-bind-guard defaults to text-only diagnosis without rendering or uploading cert images", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bind-guard-textonly-"));
+  const sentMessages = [];
+  const clockMs = Date.UTC(2026, 11, 1, 7, 46, 0);
+  let renderCalls = 0;
+  let uploadCalls = 0;
+
+  const mockBridge = {
+    async queryOrders({ orderNos }) {
+      const no = orderNos[0];
+      return {
+        orders: [],
+        summary: {
+          invalidOrderNo: false,
+          lines: [{ orderNo: no, state: "lost_reason", reason: "其他淘客通过淘礼金推广的订单" }]
+        }
+      };
+    },
+    async renderCertCard() {
+      renderCalls += 1;
+      throw new Error("renderCertCard should not be called in text-only default mode");
+    }
+  };
+
+  const guard = createTaobaoBindGuard({
+    configFile: path.join(tmpDir, "guard.json"),
+    alimamaBridge: mockBridge,
+    imageSendDelayMs: 0,
+    now: () => new Date(clockMs),
+    uploadChatImage: async () => {
+      uploadCalls += 1;
+      throw new Error("uploadChatImage should not be called in text-only default mode");
+    },
+    sendChatMessage: async (msg) => {
+      sentMessages.push(msg);
+      return { success: true };
+    }
+  });
+
+  assert.equal(guard.getStatus().settings.sendCertImage, false);
+
+  const res = await guard.inspectContactMessages(
+    { id: "2661", nickName: "Boom", userName: "wx_2661", accountId: "2" },
+    [
+      { msgId: "t1", direction: "incoming", msgSource: "0", content: "3316980325203098686", sortTime: clockMs - 5 * 60000 },
+      { msgId: "t2", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(res.results[0].handled, true);
+  assert.equal(res.results[0].status, "sent");
+  assert.equal(res.results[0].textOnly, true);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].contentType, 0);
+  assert.ok(sentMessages[0].content.includes("其他淘客通过淘礼金推广的订单"));
+  assert.equal(sentMessages[0].content.includes("下方诊断"), false);
+  assert.equal(guard.getStatus().stats.sentTextOnlyCount, 1);
+  assert.equal(guard.getStatus().stats.lastError, "");
+
+  const retryRes = await guard.retryOrderSend({
+    contactId: "2661",
+    contactName: "Boom",
+    accountId: "2",
+    orderNo: "3316980325203098686"
+  });
+  assert.equal(retryRes.success, true);
+  assert.equal(retryRes.textOnly, true);
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].contentType, 0);
+  assert.equal(renderCalls, 0);
+  assert.equal(uploadCalls, 0);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("taobao-bind-guard supports 3-way replyMode (text/image/both) and customizable template with [随机表情] & [随机字符|N]", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bind-guard-modes-"));
+  const sentMessages = [];
+  let clockMs = Date.UTC(2026, 11, 1, 8, 5, 0);
+
+  const mockBridge = {
+    async queryOrders({ orderNos }) {
+      const no = orderNos[0];
+      return {
+        orders: [],
+        summary: {
+          invalidOrderNo: false,
+          lines: [{ orderNo: no, state: "lost_reason", reason: "其他淘客通过淘礼金推广的订单" }]
+        }
+      };
+    },
+    async renderCertCard({ targetOrderNo }) {
+      return { dataUrl: "data:image/jpeg;base64,ZmFrZWRhdGE=", mimeType: "image/jpeg", model: { orderNo: targetOrderNo } };
+    }
+  };
+
+  const guard = createTaobaoBindGuard({
+    configFile: path.join(tmpDir, "guard.json"),
+    alimamaBridge: mockBridge,
+    imageSendDelayMs: 0,
+    now: () => new Date(clockMs),
+    uploadChatImage: async (_cid, fileName) => `https://qiniu.yunsert.com/${fileName}`,
+    sendChatMessage: async (msg) => {
+      sentMessages.push(msg);
+      return { success: true };
+    }
+  });
+
+  const initSettings = guard.getStatus().settings;
+  assert.equal(initSettings.replyMode, "text");
+  assert.ok(initSettings.replyTemplate.includes("[随机表情]"));
+  assert.ok(initSettings.replyTemplate.includes("[随机字符|5]"));
+
+  // 1. Default "text" mode renders template with expanded emoji + 5 random chars + reason
+  await guard.inspectContactMessages(
+    { id: "2661", nickName: "Boom", userName: "wx_2661", accountId: "2" },
+    [
+      { msgId: "m1", direction: "incoming", msgSource: "0", content: "3316980325203098681", sortTime: clockMs - 5 * 60000 },
+      { msgId: "m2", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].contentType, 0);
+  const textMsg = sentMessages[0].content;
+  assert.equal(textMsg.includes("[随机表情]"), false);
+  assert.equal(textMsg.includes("[随机字符"), false);
+  assert.ok(textMsg.includes("3316980325203098681"));
+  assert.ok(textMsg.includes("其他淘客通过淘礼金推广的订单"));
+  assert.match(textMsg, /-----[A-Za-z0-9]{5}-----/);
+  assert.ok(textMsg.includes("如仍有疑问，请回复：人工 ~"));
+
+  // 2. Switch to "image" mode -> sends ONLY 1 message with contentType=1
+  const imgCfg = guard.saveSettings({ replyMode: "image" });
+  assert.equal(imgCfg.settings.replyMode, "image");
+  assert.equal(imgCfg.settings.sendReasonText, false);
+  assert.equal(imgCfg.settings.sendCertImage, true);
+  clockMs += 60000;
+  await guard.inspectContactMessages(
+    { id: "2661", nickName: "Boom", userName: "wx_2661", accountId: "2" },
+    [
+      { msgId: "m3", direction: "incoming", msgSource: "0", content: "3316980325203098682", sortTime: clockMs - 5 * 60000 },
+      { msgId: "m4", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].contentType, 1);
+  assert.match(sentMessages[1].content, /^https:\/\/qiniu\.yunsert\.com\/[0-9a-f]{32}\.jpg$/);
+
+  // 3. Switch to "both" mode with custom template -> sends custom expanded text + image
+  const bothCfg = guard.saveSettings({
+    replyMode: "both",
+    replyTemplate: "[随机表情]自定义 {orderNo}：{reason}\n===[随机字符|7]==="
+  });
+  assert.equal(bothCfg.settings.replyMode, "both");
+  assert.equal(bothCfg.settings.sendReasonText, true);
+  assert.equal(bothCfg.settings.sendCertImage, true);
+  clockMs += 60000;
+  await guard.inspectContactMessages(
+    { id: "2661", nickName: "Boom", userName: "wx_2661", accountId: "2" },
+    [
+      { msgId: "m5", direction: "incoming", msgSource: "0", content: "3316980325203098683", sortTime: clockMs - 5 * 60000 },
+      { msgId: "m6", direction: "outgoing", isRobot: true, msgSource: "1", content: "https://qiniu.yunsert.com/1e67c16aab15424eb6a8776443087c88.png", sortTime: clockMs }
+    ]
+  );
+  assert.equal(sentMessages.length, 4);
+  assert.equal(sentMessages[2].contentType, 0);
+  assert.equal(sentMessages[2].content.includes("[随机"), false);
+  assert.match(sentMessages[2].content, /^.+自定义 3316980325203098683：其他淘客通过淘礼金推广的订单\n===[A-Za-z0-9]{7}===$/);
+  assert.equal(sentMessages[3].contentType, 1);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

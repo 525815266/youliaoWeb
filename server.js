@@ -33,6 +33,9 @@ const contactPager = createContactPager({
 });
 
 const PORT = Number(process.env.PORT || 5177);
+const ALIMAMA_API_PORT = Number(process.env.ALIMAMA_API_PORT || 0);
+const ALIMAMA_PUBLIC_BASE_URL = String(process.env.ALIMAMA_PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+const ALIMAMA_PUBLIC_IPV6_URL = String(process.env.ALIMAMA_PUBLIC_IPV6_URL || "").trim().replace(/\/+$/, "");
 const DEFAULT_API_BASE = process.env.YOUCHAT_API_BASE || "http://192.168.9.83:18080/api";
 const BROWSER_API_BASE = String(process.env.YOUCHAT_BROWSER_API_BASE || "").trim();
 const FNOS_MYSQL_CONNECTION_STRING = ensureMySQLConnectionStringOptions(process.env.YOUCHAT_MYSQL_CONNECTION_STRING || "");
@@ -88,6 +91,9 @@ function resolveBrowserCertRender(body = {}) {
 const alimamaBridge = createAlimamaBridge({
   configFile: path.join(CONFIG_DIR, "alimama-bridge.json"),
   fetchImpl: (url, opts) => fetchWithTimeout(url, opts, 55000, "Alimama bridge API"),
+  apiPort: ALIMAMA_API_PORT || PORT,
+  publicApiBaseUrl: ALIMAMA_PUBLIC_BASE_URL,
+  publicApiIpv6Url: ALIMAMA_PUBLIC_IPV6_URL,
   serverCertRenderer: (payload) => renderCertCardInNode(payload),
   fallbackCertRenderer: (payload) => dispatchBrowserCertRender(payload),
   onStatusChange: (status) => {
@@ -153,7 +159,10 @@ const taobaoBindGuard = createTaobaoBindGuard({
     return getPayloadRecords(payload);
   },
   uploadChatImage: (contactId, fileName, contentType, buffer) => (
-    uploadBufferToYouChatOss(contactId, fileName, contentType, buffer)
+    uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, DEFAULT_API_BASE, {
+      totalTimeoutMs: GUARD_IMAGE_UPLOAD_BUDGET_MS,
+      attemptTimeoutMs: GUARD_IMAGE_UPLOAD_ATTEMPT_MS
+    })
   ),
   sendChatMessage: async ({ contactId, accountId, content, contentType }) => {
     const resolvedAccountId = await resolveGuardAccountId(contactId, accountId);
@@ -191,8 +200,10 @@ const MAX_CAPTURE_TEXT = 8000;
 const MAX_LINK_PREVIEW_BYTES = 900000;
 const API_PROXY_TIMEOUT_MS = 60000;
 const OSS_UPLOAD_TIMEOUT_MS = 60000;
-const CHAT_IMAGE_UPLOAD_BUDGET_MS = 20000;
-const CHAT_IMAGE_UPLOAD_ATTEMPT_MS = 6500;
+const CHAT_IMAGE_UPLOAD_BUDGET_MS = 45000;
+const CHAT_IMAGE_UPLOAD_ATTEMPT_MS = 18000;
+const GUARD_IMAGE_UPLOAD_BUDGET_MS = 48000;
+const GUARD_IMAGE_UPLOAD_ATTEMPT_MS = 18000;
 const AI_PROXY_TIMEOUT_MS = 90000;
 const MEDIA_PROXY_TIMEOUT_MS = 30000;
 const PROMPTWORKS_TIMEOUT_MS = Math.max(10000, Number(process.env.PROMPTWORKS_TIMEOUT_MS || 60000));
@@ -1202,7 +1213,7 @@ function verifyExistingImageUrl(url, timeoutMs) {
   return warmUpOssPublicUrl(url, { timeoutMs, retryDelaysMs: [] });
 }
 
-async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, apiBase = DEFAULT_API_BASE) {
+async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer, apiBase = DEFAULT_API_BASE, uploadOptions = {}) {
   const rawName = String(fileName || "").trim();
   const safeName = /^[0-9a-f]{32}\.[a-z0-9]{2,6}$/i.test(rawName)
     ? rawName
@@ -1214,6 +1225,8 @@ async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer
   const objectKey = buildOssObjectKey(config, safeName);
   const publicHost = firstNonEmpty(config.qnDomain, config.qiniuDomain, endpoint);
   const candidatePublicUrl = publicHost && objectKey ? joinUrl(publicHost, objectKey) : "";
+  const totalTimeoutMs = Number(uploadOptions.totalTimeoutMs) || CHAT_IMAGE_UPLOAD_BUDGET_MS;
+  const attemptTimeoutMs = Number(uploadOptions.attemptTimeoutMs) || CHAT_IMAGE_UPLOAD_ATTEMPT_MS;
   const uploadResult = await uploadOssWithFailover({
     primaryEndpoint: endpoint,
     config,
@@ -1221,8 +1234,8 @@ async function uploadBufferToYouChatOss(contactId, fileName, contentType, buffer
     fileName: safeName,
     contentType: contentType || "image/jpeg",
     buffer,
-    totalTimeoutMs: CHAT_IMAGE_UPLOAD_BUDGET_MS,
-    attemptTimeoutMs: CHAT_IMAGE_UPLOAD_ATTEMPT_MS,
+    totalTimeoutMs,
+    attemptTimeoutMs,
     verifyExistingUrl: candidatePublicUrl
       ? (_, timeoutMs) => verifyExistingImageUrl(candidatePublicUrl, timeoutMs)
       : null
@@ -3977,6 +3990,81 @@ function extractUploadedUrl(payload, fallbackHost, objectKey) {
   return (publicHost || fallbackHost) && objectKey ? joinUrl(publicHost || fallbackHost, objectKey) : "";
 }
 
+async function handleOssVerify(req, res) {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { success: false, message: "Method not allowed" });
+    return;
+  }
+
+  const startedAt = Date.now();
+  try {
+    const body = await readBody(req);
+    const payload = body.length ? JSON.parse(body.toString("utf8")) : {};
+    const rawUrl = String(payload.url || "").trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      sendJson(res, 400, { success: false, message: "缺少有效的图片外网地址", warmed: false, url: "" });
+      return;
+    }
+
+    try {
+      await assertSafeExternalTarget(rawUrl);
+    } catch (error) {
+      sendJson(res, 400, {
+        success: false,
+        warmed: false,
+        url: "",
+        message: error.message || "非法图片地址"
+      });
+      return;
+    }
+
+    const warmed = await warmUpOssPublicUrl(rawUrl);
+    const ok = Boolean(rawUrl) && warmed;
+    const finalUrl = ok ? toWeChatCompatibleOssUrl(rawUrl) : "";
+    const verifyElapsedMs = Date.now() - startedAt;
+    const status = ok ? 200 : 502;
+
+    captureApi({
+      at: new Date().toISOString(),
+      method: req.method,
+      url: req.url,
+      target: String(payload.endpointHost || rawUrl),
+      status,
+      requestBody: JSON.stringify({
+        source: String(payload.source || "browser_direct"),
+        objectKey: String(payload.objectKey || ""),
+        bytes: Number(payload.bytes || 0),
+        clientElapsedMs: Number(payload.elapsedMs || 0),
+        verifyElapsedMs,
+        warmed,
+        url: finalUrl
+      }),
+      responseContentType: "application/json",
+      responseBody: ""
+    });
+
+    sendJson(res, status, {
+      success: ok,
+      warmed,
+      url: finalUrl,
+      httpsUrl: rawUrl,
+      message: ok ? "" : "图片已上传，但外网地址暂不可读取，未提交给客户",
+      retryable: !ok,
+      elapsedMs: verifyElapsedMs
+    });
+  } catch (error) {
+    const verifyElapsedMs = Date.now() - startedAt;
+    sendJson(res, 400, {
+      success: false,
+      warmed: false,
+      url: "",
+      message: error.message || "校验图片地址失败",
+      retryable: false,
+      elapsedMs: verifyElapsedMs
+    });
+  }
+}
+
 async function handleOssUpload(req, res) {
   if (req.method !== "POST") {
     sendJson(res, 405, { success: false, message: "Method not allowed" });
@@ -6315,6 +6403,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.url.startsWith("/local/oss-verify")) {
+    await handleOssVerify(req, res);
+    return;
+  }
+
   if (req.url.startsWith("/local/link-preview")) {
     await handleLinkPreview(req, res);
     return;
@@ -6359,7 +6452,8 @@ const server = http.createServer(async (req, res) => {
         lastError: campaignScannerRuntime.lastError
       },
       promptWorksApiBase: PROMPTWORKS_API_BASE,
-      port: PORT
+      port: PORT,
+      alimamaApiPort: ALIMAMA_API_PORT > 0 ? ALIMAMA_API_PORT : PORT
     });
     return;
   }
@@ -6434,6 +6528,116 @@ server.listen(PORT, () => {
   alimamaBridge.startKeepAliveScheduler();
 });
 
+const ALIMAMA_API_LOCAL_HELPER_REWRITES = {
+  "/api/orders/query": "/local/alimama/query",
+  "/api/orders/diagnose": "/local/alimama/diagnose",
+  "/api/orders/render-cert": "/local/alimama/render-cert",
+  "/api/accounts/check": "/local/alimama/account-action"
+};
+const ALIMAMA_API_PUBLIC_BLOCKED_PATHS = new Set([
+  "/local/alimama/config",
+  "/local/alimama/guard/config",
+  "/local/alimama/guard/retry",
+  "/local/alimama/guard/clear-cooldown",
+  "/local/alimama/guard/scan",
+  "/local/alimama/guard/sample-prefixes"
+]);
+const ALIMAMA_API_PUBLIC_ALLOWED_PATHS = new Set([
+  "/local/alimama/status",
+  "/local/alimama/query",
+  "/local/alimama/diagnose",
+  "/local/alimama/render-cert",
+  "/local/alimama/account-action",
+  "/local/alimama/guard/status"
+]);
+
+let alimamaApiServer = null;
+if (ALIMAMA_API_PORT > 0 && ALIMAMA_API_PORT !== PORT) {
+  alimamaApiServer = http.createServer(async (req, res) => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS"
+      });
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url, `http://localhost:${ALIMAMA_API_PORT}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === "GET" && (pathname === "/health" || pathname === "/api/health")) {
+      const st = alimamaBridge.getStatus();
+      sendJson(res, 200, {
+        ok: true,
+        service: "alimama-ai-order-api",
+        port: ALIMAMA_API_PORT,
+        publicBaseUrl: ALIMAMA_PUBLIC_BASE_URL,
+        publicIpv6Url: ALIMAMA_PUBLIC_IPV6_URL,
+        mode: st.mode,
+        executionEngine: st.executionEngine,
+        onlineCount: st.counts?.onlineCount || 0,
+        dockerOnlineCount: st.counts?.dockerOnlineCount || 0,
+        bridgeKeyConfigured: Boolean(st.bridgeKeyConfigured)
+      });
+      return;
+    }
+
+    let targetPath = pathname;
+    if (Object.prototype.hasOwnProperty.call(ALIMAMA_API_LOCAL_HELPER_REWRITES, pathname)) {
+      targetPath = ALIMAMA_API_LOCAL_HELPER_REWRITES[pathname];
+    } else if (pathname.startsWith("/api/alimama/")) {
+      targetPath = `/local/alimama/${pathname.slice("/api/alimama/".length)}`;
+    }
+
+    if (ALIMAMA_API_PUBLIC_BLOCKED_PATHS.has(targetPath)) {
+      sendJson(res, 403, { success: false, message: "Forbidden: configuration and customer-send mutations are disabled on the public AI order API port" });
+      return;
+    }
+
+    const isAllowedPath =
+      pathname === "/api/accounts"
+      || targetPath.startsWith("/local/alimama/bridge/")
+      || ALIMAMA_API_PUBLIC_ALLOWED_PATHS.has(targetPath);
+
+    if (!isAllowedPath) {
+      sendJson(res, 404, { success: false, message: "Alimama AI order API endpoint not found" });
+      return;
+    }
+
+    // Dedicated API port enforces bridgeKey across ALL allowed routes when configured.
+    const auth = alimamaBridge.verifyBridgeAuth(req, urlObj);
+    if (!auth.ok) {
+      sendJson(res, 401, { success: false, message: auth.message });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/accounts") {
+      const probeLocal = urlObj.searchParams.get("probeLocal") === "1";
+      const st = await alimamaBridge.getStatusAsync({ probeLocal });
+      sendJson(res, 200, {
+        success: true,
+        mode: st.mode,
+        executionEngine: st.executionEngine,
+        counts: st.counts,
+        accounts: st.accounts
+      });
+      return;
+    }
+
+    if (targetPath !== pathname) {
+      req.url = `${targetPath}${urlObj.search || ""}`;
+    }
+
+    await handleAlimamaBridge(req, res);
+  });
+
+  alimamaApiServer.listen(ALIMAMA_API_PORT, "0.0.0.0", () => {
+    console.log(`Alimama AI Order API: http://0.0.0.0:${ALIMAMA_API_PORT}`);
+  });
+}
+
 // 全局兜底：单个请求 handler 里未捕获的异常/拒绝不应该打崩整个服务，
 // 否则会导致全体在线客服同时掉线。这里只记录日志、保持进程存活。
 process.on("uncaughtException", (error) => {
@@ -6446,10 +6650,12 @@ process.on("unhandledRejection", (reason) => {
 
 process.on("SIGINT", () => {
   alimamaBridge.stopKeepAliveScheduler();
+  if (alimamaApiServer) alimamaApiServer.close();
   stopSignalRHubConnections().finally(() => process.exit(0));
 });
 
 process.on("SIGTERM", () => {
   alimamaBridge.stopKeepAliveScheduler();
+  if (alimamaApiServer) alimamaApiServer.close();
   stopSignalRHubConnections().finally(() => process.exit(0));
 });

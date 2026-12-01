@@ -78,9 +78,11 @@
 
     const workers = s.workers || [];
     const dockerSummary = `容器独立保活: ${s.dockerKeepAliveEnabled !== false ? `开启(每${s.dockerKeepAliveIntervalMinutes || 9}分)` : "关闭"} · 已同步授权 ${counts.dockerOnlineCount || 0}/${counts.dockerSyncedCount || 0}`;
+    const publicEndpoints = [s.publicApiBaseUrl, s.publicApiIpv6Url].filter(Boolean).join(" / ");
+    const publicTag = publicEndpoints ? ` · 外网API: ${publicEndpoints}` : "";
     $("workerMetaText").textContent = workers.length
-      ? `${dockerSummary} | Win节点: ${workers.map((w) => `${w.machineName}(${w.streamConnected ? "指令流就绪" : "仅心跳"})`).join("、")}`
-      : (s.localDirectOnline ? `${dockerSummary} | 本机直连: ${s.localHelperUrl}` : `${dockerSummary} | Win 桌面未开启，当前由容器独立保活查单`);
+      ? `${dockerSummary} | Win节点: ${workers.map((w) => `${w.machineName}(${w.streamConnected ? "指令流就绪" : "仅心跳"})`).join("、")}${publicTag}`
+      : (s.localDirectOnline ? `${dockerSummary} | 直连: ${s.activeHelperUrl || s.localHelperUrl}${publicTag}` : `${dockerSummary} | Win 桌面未开启，当前由容器独立保活查单${publicTag}`);
 
     const accounts = s.accounts || [];
     const listEl = $("accountList");
@@ -554,6 +556,54 @@
       }
       $("configModal").hidden = false;
     });
+    $("configModal").addEventListener("click", (event) => {
+      const fillBtn = event.target.closest("[data-cfg-fill-url]");
+      if (fillBtn) {
+        event.preventDefault();
+        const input = $("cfgLocalHelperUrl");
+        if (input) {
+          input.value = fillBtn.dataset.cfgFillUrl || "";
+          input.focus();
+          if (typeof input.select === "function") input.select();
+          showToast("已填入查单接口地址，点击保存生效");
+        }
+      }
+    });
+    if ($("cfgGenBridgeKeyBtn")) {
+      $("cfgGenBridgeKeyBtn").addEventListener("click", async (event) => {
+        event.preventDefault();
+        const hex = Array.from({ length: 20 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+        const nextKey = `yc_${hex}`;
+        const input = $("cfgBridgeKey");
+        if (input) {
+          input.value = nextKey;
+          input.focus();
+          if (typeof input.select === "function") input.select();
+        }
+        try {
+          await navigator.clipboard.writeText(nextKey);
+          showToast("已生成随机密钥并复制到剪贴板");
+        } catch {
+          showToast("已生成随机密钥，请手动复制保存");
+        }
+      });
+    }
+    if ($("cfgCopyBridgeKeyBtn")) {
+      $("cfgCopyBridgeKeyBtn").addEventListener("click", async (event) => {
+        event.preventDefault();
+        const val = $("cfgBridgeKey")?.value?.trim() || "";
+        if (!val) {
+          showToast("密钥输入框为空，请先输入或生成随机密钥");
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("已复制当前密钥");
+        } catch {
+          showToast("复制失败，请手动全选复制");
+        }
+      });
+    }
     $("closeConfigBtn").addEventListener("click", () => {
       $("configModal").hidden = true;
     });
