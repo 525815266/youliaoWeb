@@ -4,6 +4,11 @@
 
 ## Mission
 
+2026-12-01 primary intermittent image-send investigation is in `PROJECT_MEMORY.md` section 97. Times are China time.
+
+- Primary Web capture on fnOS shows 140,994-byte uploads timing out across Qiniu nodes twice at 15:45. A same-size JPEG passed upload and URL verification in 446 ms at 15:52. A 118,737-byte JPEG hit post-upload URL verification failure, followed by success for a same-size request about 3.4 s later. Sample correlation is based on byte count.
+- Native logs show forced offline at 14:53 and a socket error at 14:56, followed by registrations. The user screenshot confirms recipient receipt for one 15:44 image. `SendMsg success=true,data=true` confirms submission acceptance. Per-message delivery receipts and the delivery meaning of `consumeTime=0` remain unverified. The fnOS inspection was read-only.
+
 2026-11-30 image send follow-up in `PROJECT_MEMORY.md` section 96. Both fnOS Web containers run the bounded upload and explicit acceptance changes.
 
 - `lib/oss-uploader.js` and `server.js`: 20s total upload budget, 6.5s endpoint attempts, HTTPS Qiniu upload, exact relay URL verification, and capture stage/attempt timing. HTTP 200 from OSS alone is insufficient for `/local/oss-upload` to return a sendable URL.
